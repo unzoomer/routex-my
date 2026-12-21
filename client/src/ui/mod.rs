@@ -4,13 +4,15 @@ use crate::{
 };
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, Vec2};
+use std::time::{Duration, Instant};
 use tray_icon::menu::MenuEvent;
 
 pub struct RouteXApp {
     connected: bool,
     selected_server: usize,
     ping_history: Vec<f32>,
-    frame: u64,
+    started: Instant,
+    next_detection: Instant,
     connection: Option<Connection>,
     tunnel_error: Option<String>,
     latency: Option<LatencyMeter>,
@@ -35,7 +37,8 @@ impl RouteXApp {
             connected: false,
             selected_server: 0,
             ping_history: vec![38.0, 35.0, 30.0, 28.0, 26.0, 24.0, 27.0, 25.0, 23.0, 24.0],
-            frame: 0,
+            started: Instant::now(),
+            next_detection: Instant::now(),
             connection: None,
             tunnel_error: None,
             latency: None,
@@ -63,13 +66,13 @@ impl RouteXApp {
     }
 
     fn disconnect(&mut self) {
-        self.latency = None;
         if let Some(mut connection) = self.connection.take() {
             if let Err(err) = connection.stop() {
                 log::error!("WireGuard stopped: {err:#}");
                 self.tunnel_error = Some(format!("{err:#}"));
             }
         }
+        self.latency = None;
         self.connected = false;
         self.current_ping = 0.0;
         self.direct_ping = 0.0;
@@ -183,7 +186,8 @@ impl eframe::App for RouteXApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.frame += 1;
+        // Poll the tray and worker without running an idle render loop.
+        ctx.request_repaint_after(Duration::from_millis(200));
 
         let mut quit = crate::tunnel::exit_requested();
         while let Ok(event) = MenuEvent::receiver().try_recv() {
@@ -201,8 +205,9 @@ impl eframe::App for RouteXApp {
         }
         self.update_connection();
 
-        if self.frame.is_multiple_of(120) {
+        if !self.auth_screen && Instant::now() >= self.next_detection {
             self.running_games = self.game_detector.detect_running();
+            self.next_detection = Instant::now() + Duration::from_secs(2);
         }
 
         ctx.style_mut(|s| {
@@ -343,7 +348,6 @@ impl eframe::App for RouteXApp {
                         });
                     });
                 });
-            ctx.request_repaint();
             return;
         }
 
@@ -415,7 +419,7 @@ impl eframe::App for RouteXApp {
                 });
                 ui.add_space(6.0);
 
-                let uptime = self.frame / 60;
+                let uptime = self.started.elapsed().as_secs();
                 let mins = uptime / 60;
                 let secs = uptime % 60;
                 ui.horizontal(|ui| {
@@ -729,7 +733,5 @@ impl eframe::App for RouteXApp {
                     ui.add_space(4.0);
                 }
             });
-
-        ctx.request_repaint();
     }
 }
