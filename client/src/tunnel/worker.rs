@@ -139,6 +139,9 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
     routes.server_subnet()?;
     ip::verify_endpoint(endpoint)?;
 
+    // Drop the socket first so closesocket cancels WSAEventSelect before
+    // WSACloseEvent releases its handle, including on early returns.
+    let event;
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     // Pin the transport socket too, even if a network change invalidates the route.
     let index = endpoint.interface.to_be_bytes();
@@ -155,7 +158,7 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
         return Err(socket_error().into());
     }
     socket.connect(config.server_addr)?;
-    let event = ReadEvent::new(&socket)?;
+    event = ReadEvent::new(&socket)?;
     let allocation_failures = std::cell::Cell::new(0u8);
     let write = |packet: Output<'_>| -> Result<()> {
         match packet {
@@ -224,7 +227,12 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
         }
         match socket.recv(&mut network) {
             Ok(n) => engine.process(Input::Network(&network[..n]), write)?,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+            // Winsock reports ICMP port unreachable / TTL expired for a
+            // previous UDP datagram here. Let the WireGuard retry timer run.
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || matches!(err.raw_os_error(), Some(WSAECONNRESET | WSAENETRESET)) =>
+            {
                 if idle {
                     event.wait(
                         &socket,
