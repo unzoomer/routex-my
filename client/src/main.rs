@@ -25,12 +25,13 @@ use tray_icon::{
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
     env_logger::init();
+    tunnel::install_exit_handler();
 
     let cfg = config::Config::load_or_create()?;
 
     let tray_menu = Menu::new();
-    let show_item = MenuItem::new("Открыть RouteX", true, None);
-    let quit_item = MenuItem::new("Выход", true, None);
+    let show_item = MenuItem::with_id("show", "Открыть RouteX", true, None);
+    let quit_item = MenuItem::with_id("quit", "Выход", true, None);
     tray_menu.append(&show_item).unwrap();
     tray_menu.append(&quit_item).unwrap();
 

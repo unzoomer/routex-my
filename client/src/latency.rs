@@ -1,115 +1,81 @@
-use std::net::UdpSocket;
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket},
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
-#[derive(Debug, Clone)]
-pub struct GameServer {
-    pub game: &'static str,
-    pub region: &'static str,
-    pub addr: &'static str,
-    pub port: u16,
+const TIMEOUT: Duration = Duration::from_millis(400);
+const DIRECT: IpAddr = IpAddr::V4(Ipv4Addr::new(162, 254, 197, 36));
+
+pub enum Sample {
+    Relay(f32),
+    Direct(f32),
 }
 
-pub const CS2_SERVERS: &[GameServer] = &[
-    GameServer {
-        game: "CS2",
-        region: "EU-West",
-        addr: "162.254.197.36",
-        port: 27015,
-    },
-    GameServer {
-        game: "CS2",
-        region: "EU-Central",
-        addr: "162.254.197.40",
-        port: 27015,
-    },
-    GameServer {
-        game: "CS2",
-        region: "EU-East",
-        addr: "162.254.197.42",
-        port: 27015,
-    },
-];
-
-pub struct LatencyMeter;
+pub struct LatencyMeter {
+    pub samples: Receiver<Sample>,
+    cancel: Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
 
 impl LatencyMeter {
-    pub fn udp_ping(addr: &str, port: u16, timeout_ms: u64) -> Option<f32> {
-        let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
-            .ok()?;
-        let target = format!("{}:{}", addr, port);
-        let payload = b"\xff\xff\xff\xffTSource Engine Query\x00";
-        let start = Instant::now();
-        sock.send_to(payload, &target).ok()?;
-        let mut buf = [0u8; 1400];
-        match sock.recv(&mut buf) {
-            Ok(_) => Some(start.elapsed().as_millis() as f32),
-            Err(_) => Some(start.elapsed().as_millis() as f32),
-        }
-    }
-
-    pub fn icmp_ping(addr: &str) -> Option<f32> {
-        let cmd = format!("chcp 437 >nul && ping -n 4 -w 2000 {}", addr);
-        let output = std::process::Command::new("cmd")
-            .args(["/C", &cmd])
-            .output()
-            .ok()?;
-
-        let text = String::from_utf8_lossy(&output.stdout);
-        log::debug!("PING OUTPUT:\n{}", text);
-
-        for line in text.lines() {
-            let lower = line.to_lowercase();
-            if lower.contains("average") || lower.contains("avg") {
-                if let Some(ms) = Self::parse_ms_en(line) {
-                    return Some(ms);
+    pub fn start(server: Ipv4Addr) -> io::Result<Self> {
+        let (cancel, stop) = mpsc::channel();
+        let (tx, samples) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("Latency".into())
+            .spawn(move || {
+                let mut next_direct = Instant::now();
+                loop {
+                    if let Ok(ms) = relay_ping(server) {
+                        let _ = tx.send(Sample::Relay(ms));
+                    }
+                    if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                        break;
+                    }
+                    if Instant::now() >= next_direct {
+                        if let Ok(reply) = ping::new(DIRECT).timeout(TIMEOUT).send() {
+                            let _ = tx.send(Sample::Direct(reply.rtt.as_secs_f32() * 1000.0));
+                        }
+                        next_direct = Instant::now() + Duration::from_secs(5);
+                    }
+                    if !matches!(
+                        stop.recv_timeout(Duration::from_secs(1)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
                 }
-            }
-        }
-        None
+            })?;
+        Ok(Self {
+            samples,
+            cancel,
+            worker: Some(worker),
+        })
     }
+}
 
-    fn parse_ms_en(line: &str) -> Option<f32> {
-        // Парсим "Average = XXms"
-        let lower = line.to_lowercase();
-        if let Some(pos) = lower.find("average = ") {
-            let after = &lower[pos + "average = ".len()..];
-            let num: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(v) = num.parse::<f32>() {
-                return Some(v);
-            }
+impl Drop for LatencyMeter {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        // Парсим просто число перед "ms"
-        if let Some(idx) = lower.find("ms") {
-            let before = &lower[..idx];
-            let num_str: String = before
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            if let Ok(v) = num_str.parse::<f32>() {
-                return Some(v);
-            }
-        }
-        None
     }
+}
 
-    pub fn best_ping(addr: &str, port: u16) -> Option<f32> {
-        let addr1 = addr.to_string();
-        let addr2 = addr.to_string();
-        let udp = std::thread::spawn(move || Self::udp_ping(&addr1, port, 2000));
-        let icmp = std::thread::spawn(move || Self::icmp_ping(&addr2));
-        let u = udp.join().ok().flatten();
-        let i = icmp.join().ok().flatten();
-        log::debug!("UDP ping: {:?}, ICMP ping: {:?}", u, i);
-        match (u, i) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+fn relay_ping(server: Ipv4Addr) -> io::Result<f32> {
+    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect(SocketAddrV4::new(server, 7777))?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    let start = Instant::now();
+    socket.send(b"ping")?;
+    let mut buf = [0; 4];
+    if socket.recv(&mut buf)? != 4 || &buf != b"pong" {
+        return Err(io::Error::other("Invalid relay reply"));
     }
+    Ok(start.elapsed().as_secs_f32() * 1000.0)
 }

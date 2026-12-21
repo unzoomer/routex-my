@@ -4,7 +4,12 @@ mod monitor;
 #[cfg(windows)]
 pub use monitor::Monitor;
 
-use std::{collections::HashSet, io, net::Ipv4Addr};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    net::Ipv4Addr,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Route {
@@ -17,6 +22,7 @@ pub struct Route {
 pub trait RouteTable {
     /// False means the row already existed and is not ours to delete.
     fn add(&mut self, route: Route) -> io::Result<bool>;
+    fn renew(&mut self, route: Route) -> io::Result<()>;
     fn remove(&mut self, route: Route) -> io::Result<()>;
 }
 
@@ -25,6 +31,7 @@ pub struct Routes<T: RouteTable> {
     interface: u32,
     endpoint: Ipv4Addr,
     owned: HashSet<Route>,
+    recent: HashMap<Ipv4Addr, Instant>,
 }
 
 impl<T: RouteTable> Routes<T> {
@@ -34,12 +41,40 @@ impl<T: RouteTable> Routes<T> {
             interface,
             endpoint,
             owned: HashSet::new(),
+            recent: HashMap::new(),
         }
     }
 
     fn install(&mut self, route: Route) -> io::Result<()> {
+        // Guard every route source, including a future prefix covering the endpoint.
+        if route.interface == self.interface
+            && (u32::from(route.network) ^ u32::from(self.endpoint)).leading_zeros()
+                >= u32::from(route.prefix)
+        {
+            return Err(io::Error::other(
+                "WireGuard endpoint would enter the tunnel",
+            ));
+        }
         if !self.owned.contains(&route) && self.table.add(route)? {
             self.owned.insert(route);
+        }
+        Ok(())
+    }
+
+    pub fn pin_endpoint(&mut self, route: Route) -> io::Result<()> {
+        if route.network != self.endpoint
+            || route.prefix != 32
+            || route.gateway.is_unspecified()
+            || route.interface == self.interface
+        {
+            return Err(io::Error::other("Invalid physical endpoint route"));
+        }
+        self.install(route)
+    }
+
+    pub fn renew(&mut self) -> io::Result<()> {
+        for &route in &self.owned {
+            self.table.renew(route)?;
         }
         Ok(())
     }
@@ -53,7 +88,7 @@ impl<T: RouteTable> Routes<T> {
         })
     }
 
-    pub fn discord(&mut self, ip: Ipv4Addr) -> io::Result<()> {
+    fn discord(&mut self, ip: Ipv4Addr) -> io::Result<()> {
         if ip == self.endpoint || !remote_unicast(ip) {
             return Ok(());
         }
@@ -63,6 +98,38 @@ impl<T: RouteTable> Routes<T> {
             interface: self.interface,
             gateway: Ipv4Addr::UNSPECIFIED,
         })
+    }
+
+    /// Keep discoveries made during a handshake. Stop routing inactive destinations
+    /// after a minute, or immediately when there is no WireGuard session.
+    pub fn update_discord(&mut self, ips: HashSet<Ipv4Addr>, connected: bool, now: Instant) {
+        for ip in ips {
+            if ip != self.endpoint && remote_unicast(ip) {
+                self.recent.insert(ip, now);
+            }
+        }
+        self.recent
+            .retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(60));
+        self.owned.retain(|route| {
+            if route.interface != self.interface
+                || route.prefix != 32
+                || (connected && self.recent.contains_key(&route.network))
+            {
+                return true;
+            }
+            if let Err(err) = self.table.remove(*route) {
+                log::warn!("Failed to remove {route:?}: {err}");
+                return true; // Retry removal at the next poll.
+            }
+            false
+        });
+        if connected {
+            for ip in self.recent.keys().copied().collect::<Vec<_>>() {
+                if let Err(err) = self.discord(ip) {
+                    log::warn!("Cannot route Discord destination {ip}: {err}");
+                }
+            }
+        }
     }
 }
 
@@ -96,6 +163,8 @@ mod tests {
     struct Table {
         added: Vec<Route>,
         removed: Vec<Route>,
+        renewed: Vec<Route>,
+        fail_remove: bool,
         preexisting: Option<Ipv4Addr>,
         fail: bool,
     }
@@ -108,13 +177,26 @@ mod tests {
             self.added.push(route);
             Ok(Some(route.network) != self.preexisting)
         }
+        fn renew(&mut self, route: Route) -> io::Result<()> {
+            self.renewed.push(route);
+            Ok(())
+        }
         fn remove(&mut self, route: Route) -> io::Result<()> {
             self.removed.push(route);
+            if self.fail_remove {
+                return Err(io::Error::other("remove"));
+            }
             Ok(())
         }
     }
 
-    const SERVER: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 9);
+    const SERVER: Ipv4Addr = Ipv4Addr::new(44, 55, 66, 77);
+    const PIN: Route = Route {
+        network: SERVER,
+        prefix: 32,
+        interface: 3,
+        gateway: Ipv4Addr::new(192, 168, 1, 1),
+    };
     const VOICE: Ipv4Addr = Ipv4Addr::new(104, 29, 1, 2);
 
     #[test]
@@ -172,5 +254,94 @@ mod tests {
         }
         assert_eq!(table.added.len(), 1);
         assert!(table.removed.is_empty());
+    }
+
+    #[test]
+    fn endpoint_only_uses_physical_gateway_even_when_seen_by_discord() {
+        assert!(remote_unicast(SERVER));
+        let mut table = Table::default();
+        {
+            let mut routes = Routes::new(&mut table, 12, SERVER);
+            routes.discord(SERVER).unwrap();
+            assert!(routes
+                .pin_endpoint(Route {
+                    interface: 12,
+                    ..PIN
+                })
+                .is_err());
+            assert!(routes
+                .install(Route {
+                    interface: 12,
+                    prefix: 24,
+                    network: Ipv4Addr::new(44, 55, 66, 0),
+                    ..PIN
+                })
+                .is_err());
+            routes.pin_endpoint(PIN).unwrap();
+            routes.discord(SERVER).unwrap();
+            routes.renew().unwrap();
+        }
+        assert_eq!(table.added, [PIN]);
+        assert_eq!(table.removed, [PIN]);
+        assert_eq!(table.renewed, [PIN]);
+    }
+
+    #[test]
+    fn existing_endpoint_is_never_changed_or_removed() {
+        let mut table = Table {
+            preexisting: Some(SERVER),
+            ..Default::default()
+        };
+        {
+            let mut routes = Routes::new(&mut table, 12, SERVER);
+            routes.pin_endpoint(PIN).unwrap();
+            routes.discord(VOICE).unwrap();
+            routes.renew().unwrap();
+        }
+        assert_eq!(table.removed, [table.added[1]]);
+        assert_eq!(table.renewed, table.removed);
+    }
+
+    #[test]
+    fn unwind_attempts_every_owned_row_even_on_remove_failure() {
+        let mut table = Table {
+            fail_remove: true,
+            ..Default::default()
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut routes = Routes::new(&mut table, 12, SERVER);
+            routes.pin_endpoint(PIN).unwrap();
+            routes.server_subnet().unwrap();
+            routes.discord(VOICE).unwrap();
+            panic!("simulated worker failure");
+        }));
+        assert!(result.is_err());
+        assert_eq!(table.removed.len(), 3);
+        assert!(table
+            .added
+            .iter()
+            .all(|route| table.removed.contains(route)));
+    }
+
+    #[test]
+    fn early_udp_is_routed_after_handshake_and_ages_out_without_touching_pin() {
+        let start = Instant::now();
+        let mut table = Table::default();
+        let mut routes = Routes::new(&mut table, 12, SERVER);
+        routes.pin_endpoint(PIN).unwrap();
+        routes.update_discord(HashSet::from([VOICE, SERVER]), false, start);
+        assert_eq!(routes.table.added, [PIN]);
+        routes.update_discord(HashSet::new(), true, start + Duration::from_secs(2));
+        let host = routes.table.added[1];
+        assert_eq!(host.network, VOICE);
+        routes.update_discord(HashSet::new(), true, start + Duration::from_secs(61));
+        assert_eq!(routes.table.removed, [host]);
+        routes.update_discord(
+            HashSet::from([VOICE]),
+            true,
+            start + Duration::from_secs(62),
+        );
+        routes.update_discord(HashSet::new(), false, start + Duration::from_secs(63));
+        assert_eq!(routes.table.removed, [host, host]);
     }
 }

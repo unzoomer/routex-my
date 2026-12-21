@@ -13,6 +13,7 @@ use std::{
     net::{Ipv4Addr, UdpSocket},
     os::windows::io::AsRawSocket,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, TryRecvError},
         Arc,
     },
@@ -78,8 +79,9 @@ impl ReadEvent {
 
     fn wait(&self, socket: &UdpSocket, session: &wintun::Session, timeout: Duration) -> Result<()> {
         let events = [self.0 as _, session.get_read_wait_event()?.0 as _];
-        let signaled =
-            unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout.as_millis() as u32) };
+        let signaled = unsafe {
+            WaitForMultipleObjects(2, events.as_ptr(), 0, timeout.as_millis().max(1) as u32)
+        };
         match signaled {
             WAIT_FAILED => return Err(io::Error::last_os_error().into()),
             WAIT_OBJECT_0 => {
@@ -107,7 +109,13 @@ impl Drop for ReadEvent {
     }
 }
 
-pub fn run(config: &Config, stop: Receiver<bool>) -> Result<()> {
+pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -> Result<()> {
+    let stopping =
+        || super::exit_requested() || !matches!(stop.try_recv(), Err(TryRecvError::Empty));
+    if stopping() {
+        return Ok(());
+    }
+    let endpoint = ip::endpoint_route(*config.server_addr.ip())?;
     let tunnel = Tunn::new(
         x25519::StaticSecret::from(config.private_key),
         x25519::PublicKey::from(config.server_public_key),
@@ -122,21 +130,61 @@ pub fn run(config: &Config, stop: Receiver<bool>) -> Result<()> {
     let wintun = unsafe { wintun::load_from_path(dll) }.context("Loading wintun.dll")?;
     let adapter = wintun::Adapter::create(&wintun, "RouteX", "RouteX Tunnel", None)?;
     let session = Arc::new(adapter.start_session(wintun::MAX_RING_CAPACITY)?);
-    let interface = adapter.get_adapter_index()?;
+    let interface = ip::adapter_index(&adapter)?;
+    // Release routes and the address before waiting for ETW to finish on shutdown.
+    let monitor;
     let _address = AdapterConfig::install(interface, config.client_ip)?;
     let mut routes = Routes::new(ip::WindowsTable, interface, *config.server_addr.ip());
+    routes.pin_endpoint(endpoint)?;
     routes.server_subnet()?;
+    ip::verify_endpoint(endpoint)?;
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
+    // Pin the transport socket too, even if a network change invalidates the route.
+    let index = endpoint.interface.to_be_bytes();
+    if unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            IPPROTO_IP,
+            IP_UNICAST_IF,
+            index.as_ptr(),
+            4,
+        )
+    } == SOCKET_ERROR
+    {
+        return Err(socket_error().into());
+    }
     socket.connect(config.server_addr)?;
     let event = ReadEvent::new(&socket)?;
+    let allocation_failures = std::cell::Cell::new(0u8);
     let write = |packet: Output<'_>| -> Result<()> {
         match packet {
             Output::Network(data) => {
-                socket.send(data)?;
+                if let Err(err) = socket.send(data) {
+                    if err.kind() != io::ErrorKind::WouldBlock
+                        && err.raw_os_error() != Some(WSAENOBUFS)
+                    {
+                        return Err(err.into());
+                    }
+                    // A saturated nonblocking socket may drop a datagram. The
+                    // WireGuard timer will retransmit a lost handshake.
+                }
             }
             Output::Adapter(data) => {
-                let mut packet = session.allocate_send_packet(data.len().try_into()?)?;
+                // wintun 0.4 returns a localized string for a full ring. Tolerate
+                // isolated drops without masking a persistently broken adapter.
+                let mut packet = match session.allocate_send_packet(data.len().try_into()?) {
+                    Ok(packet) => packet,
+                    Err(err) if allocation_failures.get() < 7 => {
+                        if allocation_failures.get() == 0 {
+                            log::warn!("Wintun packet allocation failed: {err}");
+                        }
+                        allocation_failures.set(allocation_failures.get() + 1);
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                allocation_failures.set(0);
                 packet.bytes_mut().copy_from_slice(data);
                 session.send_packet(packet);
             }
@@ -144,22 +192,28 @@ pub fn run(config: &Config, stop: Receiver<bool>) -> Result<()> {
         Ok(())
     };
 
+    if stopping() {
+        return Ok(());
+    }
     let mut network = vec![0u8; u16::MAX as usize];
     engine.process(Input::Start, write)?;
-    let monitor = Monitor::start()?;
+    monitor = Monitor::start()?;
     let mut next_tick = Instant::now() + TICK;
-    while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
+    let mut next_renewal = Instant::now() + Duration::from_secs(30);
+    while !stopping() {
         if Instant::now() >= next_tick {
             engine.process(Input::Timer, write)?;
             next_tick = Instant::now() + TICK;
+            connected.store(engine.connected(), Ordering::Release);
+            if Instant::now() >= next_renewal {
+                routes.renew()?;
+                next_renewal = Instant::now() + Duration::from_secs(30);
+            }
             if let Some(ips) = monitor.poll()? {
-                if engine.connected() {
-                    for ip in ips {
-                        if let Err(err) = routes.discord(ip) {
-                            log::warn!("Cannot route Discord destination {ip}: {err}");
-                        }
-                    }
-                }
+                // A previously existing temporary pin may have expired.
+                routes.pin_endpoint(endpoint)?;
+                ip::verify_endpoint(endpoint)?;
+                routes.update_discord(ips, engine.connected(), Instant::now());
             }
         }
         // At most one packet per direction before checking the clock and stop signal.

@@ -59,6 +59,7 @@ mod win {
         ptr::null,
         sync::{mpsc, Arc, Mutex},
         thread,
+        time::{Duration, Instant},
     };
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     use windows_sys::{
@@ -77,7 +78,7 @@ mod win {
     pub struct DiscordMonitor {
         processes: System,
         udp: Option<UdpTrace>,
-        was_running: bool,
+        retry_after: Instant,
     }
 
     impl DiscordMonitor {
@@ -85,7 +86,7 @@ mod win {
             Self {
                 processes: System::new(),
                 udp: None,
-                was_running: false,
+                retry_after: Instant::now(),
             }
         }
 
@@ -104,13 +105,21 @@ mod win {
                 .collect();
             if pids.is_empty() {
                 self.udp = None;
-                self.was_running = false;
+                self.retry_after = Instant::now();
                 return HashSet::new();
             }
 
             // Only keep the system trace running while Discord is present.
-            if !self.was_running {
-                self.was_running = true;
+            if self
+                .udp
+                .as_ref()
+                .and_then(|trace| trace.worker.as_ref())
+                .is_some_and(thread::JoinHandle::is_finished)
+            {
+                self.udp = None;
+            }
+            if self.udp.is_none() && Instant::now() >= self.retry_after {
+                self.retry_after = Instant::now() + Duration::from_secs(30);
                 match UdpTrace::start() {
                     Ok(trace) => self.udp = Some(trace),
                     Err(err) => log::warn!("Discord UDP tracking unavailable (ETW): {err}"),

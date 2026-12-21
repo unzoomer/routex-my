@@ -1,20 +1,25 @@
+use crate::{
+    latency::{LatencyMeter, Sample},
+    tunnel::Connection,
+};
 use eframe::egui;
 use egui::{Color32, FontId, RichText, Stroke, Vec2};
+use tray_icon::menu::MenuEvent;
 
 pub struct RouteXApp {
     connected: bool,
     selected_server: usize,
     ping_history: Vec<f32>,
     frame: u64,
-    tunnel_tx: Option<std::sync::mpsc::Sender<bool>>,
-    ping_rx: Option<std::sync::mpsc::Receiver<f32>>,
+    connection: Option<Connection>,
+    tunnel_error: Option<String>,
+    latency: Option<LatencyMeter>,
     current_ping: f32,
     selected_game: usize,
     game_detector: crate::games::GameDetector,
     running_games: Vec<&'static crate::games::Game>,
     config: crate::config::Config,
     direct_ping: f32,
-    direct_rx: Option<std::sync::mpsc::Receiver<f32>>,
     // Auth
     auth_email: String,
     auth_password: String,
@@ -31,21 +36,76 @@ impl RouteXApp {
             selected_server: 0,
             ping_history: vec![38.0, 35.0, 30.0, 28.0, 26.0, 24.0, 27.0, 25.0, 23.0, 24.0],
             frame: 0,
-            tunnel_tx: None,
-            ping_rx: None,
+            connection: None,
+            tunnel_error: None,
+            latency: None,
             current_ping: 0.0,
             selected_game: 0,
             game_detector: crate::games::GameDetector::new(),
             running_games: Vec::new(),
             config,
             direct_ping: 0.0,
-            direct_rx: None,
             auth_email: String::new(),
             auth_password: String::new(),
             auth_token: None,
             auth_error: String::new(),
             logged_in: false,
             auth_screen: true,
+        }
+    }
+
+    fn connect(&mut self) {
+        self.tunnel_error = None;
+        match Connection::start(self.config.clone()) {
+            Ok(connection) => self.connection = Some(connection),
+            Err(err) => self.tunnel_error = Some(format!("{err:#}")),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.latency = None;
+        if let Some(mut connection) = self.connection.take() {
+            if let Err(err) = connection.stop() {
+                log::error!("WireGuard stopped: {err:#}");
+                self.tunnel_error = Some(format!("{err:#}"));
+            }
+        }
+        self.connected = false;
+        self.current_ping = 0.0;
+        self.direct_ping = 0.0;
+    }
+
+    fn update_connection(&mut self) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        if connection.finished() {
+            self.disconnect();
+            return;
+        }
+        if self.connected != connection.connected() {
+            self.connected = connection.connected();
+            self.latency = if self.connected {
+                LatencyMeter::start(*self.config.server_addr.ip())
+                    .inspect_err(|err| log::warn!("Latency monitor unavailable: {err}"))
+                    .ok()
+            } else {
+                None
+            };
+        }
+        if let Some(meter) = &self.latency {
+            for sample in meter.samples.try_iter() {
+                match sample {
+                    Sample::Relay(ping) => {
+                        self.current_ping = ping;
+                        self.ping_history.push(ping);
+                        if self.ping_history.len() > 50 {
+                            self.ping_history.remove(0);
+                        }
+                    }
+                    Sample::Direct(ping) => self.direct_ping = ping,
+                }
+            }
         }
     }
 
@@ -139,24 +199,28 @@ const SERVERS: &[Server] = &[
 ];
 
 impl eframe::App for RouteXApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.disconnect();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame += 1;
 
-        if let Some(rx) = &self.ping_rx {
-            if let Ok(ping) = rx.try_recv() {
-                self.current_ping = ping;
-                self.ping_history.push(ping);
-                if self.ping_history.len() > 50 {
-                    self.ping_history.remove(0);
-                }
+        let mut quit = crate::tunnel::exit_requested();
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == "quit" {
+                quit = true;
+            } else if event.id == "show" {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
-
-        if let Some(rx) = &self.direct_rx {
-            if let Ok(ping) = rx.try_recv() {
-                self.direct_ping = ping;
-            }
+        if quit {
+            self.disconnect();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
+        self.update_connection();
 
         if self.frame.is_multiple_of(120) {
             self.running_games = self.game_detector.detect_running();
@@ -419,6 +483,10 @@ impl eframe::App for RouteXApp {
                             CYAN,
                             format!("CONNECTED → {}", SERVERS[self.selected_server].name),
                         )
+                    } else if self.connection.is_some() {
+                        ("○", YELLOW, "CONNECTING → WIREGUARD".to_string())
+                    } else if self.tunnel_error.is_some() {
+                        ("○", RED, "DISCONNECTED → ERROR".to_string())
                     } else {
                         ("○", RED, "DISCONNECTED → IDLE".to_string())
                     };
@@ -427,14 +495,17 @@ impl eframe::App for RouteXApp {
                             .font(FontId::monospace(12.0))
                             .color(status_color),
                     );
-                    ui.label(
+                    let status = ui.label(
                         RichText::new(&status_text)
                             .font(FontId::monospace(11.0))
                             .color(status_color),
                     );
 
+                    if let Some(error) = &self.tunnel_error {
+                        status.on_hover_text(error);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (btn_text, btn_color) = if self.connected {
+                        let (btn_text, btn_color) = if self.connection.is_some() {
                             ("[ DISCONNECT ]", RED)
                         } else {
                             ("[ CONNECT ]", CYAN)
@@ -450,55 +521,10 @@ impl eframe::App for RouteXApp {
                         );
 
                         if btn.clicked() {
-                            self.connected = !self.connected;
-                            if self.connected {
-                                let config = self.config.clone();
-                                let (tx, rx) = std::sync::mpsc::channel::<bool>();
-                                self.tunnel_tx = Some(tx);
-                                std::thread::spawn(move || {
-                                    if let Err(e) = crate::tunnel::run(&config, rx) {
-                                        log::error!("Tunnel error: {e:#}");
-                                    }
-                                });
-
-                                let (ping_tx, ping_rx) = std::sync::mpsc::channel::<f32>();
-                                self.ping_rx = Some(ping_rx);
-                                let server_addr_ping = self.config.server_addr.to_string();
-
-                                std::thread::spawn(move || loop {
-                                    let sock = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-                                    sock.set_read_timeout(Some(std::time::Duration::from_millis(
-                                        2000,
-                                    )))
-                                    .unwrap();
-                                    let ping_addr = server_addr_ping.replace(":51820", ":7777");
-                                    let start = std::time::Instant::now();
-                                    let _ = sock.send_to(b"ping", &ping_addr);
-                                    let mut buf = [0u8; 4];
-                                    if sock.recv(&mut buf).is_ok() {
-                                        let ping = start.elapsed().as_millis() as f32;
-                                        let _ = ping_tx.send(ping);
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_secs(1));
-                                });
-
-                                let (direct_tx, direct_rx) = std::sync::mpsc::channel::<f32>();
-                                self.direct_rx = Some(direct_rx);
-
-                                std::thread::spawn(move || loop {
-                                    if let Some(ping) =
-                                        crate::latency::LatencyMeter::icmp_ping("162.254.197.36")
-                                    {
-                                        let _ = direct_tx.send(ping);
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_secs(5));
-                                });
+                            if self.connection.is_some() {
+                                self.disconnect();
                             } else {
-                                self.tunnel_tx = None;
-                                self.ping_rx = None;
-                                self.direct_rx = None;
-                                self.current_ping = 0.0;
-                                self.direct_ping = 0.0;
+                                self.connect();
                             }
                         }
                     });

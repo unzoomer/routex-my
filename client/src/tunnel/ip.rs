@@ -42,6 +42,19 @@ fn removed(status: u32) -> io::Result<()> {
     }
 }
 
+// The adapter can still be missing from GetAdaptersAddresses before its first IP.
+pub fn adapter_index(adapter: &wintun::Adapter) -> io::Result<u32> {
+    let luid = windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH {
+        Value: unsafe { adapter.get_luid().Value },
+    };
+    let mut index = 0;
+    let status = unsafe { ip::ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    if status != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(index)
+}
+
 // Leave room for the outer UDP, IP and WireGuard headers.
 pub fn configure_mtu(interface: u32) -> io::Result<()> {
     let mut row = ip::MIB_IPINTERFACE_ROW {
@@ -95,6 +108,10 @@ impl Route {
         row.NextHop = sockaddr(self.gateway);
         row.Protocol = MIB_IPPROTO_NETMGMT;
         row.Metric = 0;
+        // A killed process cannot run Drop. Expire its routes unless renewed.
+        row.Immortal = false;
+        row.ValidLifetime = 120;
+        row.PreferredLifetime = row.ValidLifetime;
         row
     }
 }
@@ -106,7 +123,100 @@ impl RouteTable for WindowsTable {
         created(unsafe { ip::CreateIpForwardEntry2(&route.row()) })
     }
 
+    fn renew(&mut self, route: Route) -> io::Result<()> {
+        let status = unsafe { ip::SetIpForwardEntry2(&route.row()) };
+        if status != NO_ERROR {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
     fn remove(&mut self, route: Route) -> io::Result<()> {
         removed(unsafe { ip::DeleteIpForwardEntry2(&route.row()) })
     }
+}
+
+fn physical_default(row: &ip::MIB_IPFORWARD_ROW2) -> Option<(u64, u32, Ipv4Addr)> {
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    if row.DestinationPrefix.PrefixLength != 0 || row.Loopback || row.ValidLifetime == 0 {
+        return None;
+    }
+    // Таблица запрошена только для AF_INET.
+    let gateway = Ipv4Addr::from(unsafe { row.NextHop.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes());
+    if gateway.is_unspecified() {
+        return None;
+    }
+
+    let mut link = ip::MIB_IF_ROW2 {
+        InterfaceIndex: row.InterfaceIndex,
+        ..Default::default()
+    };
+    // HardwareInterface — первый бит InterfaceAndOperStatusFlags в netioapi.h.
+    const HARDWARE_INTERFACE: u8 = 1;
+    if unsafe { ip::GetIfEntry2(&mut link) } != NO_ERROR
+        || link.OperStatus != IfOperStatusUp
+        || link.InterfaceAndOperStatusFlags._bitfield & HARDWARE_INTERFACE == 0
+    {
+        return None;
+    }
+    let mut iface = ip::MIB_IPINTERFACE_ROW {
+        Family: AF_INET,
+        InterfaceIndex: row.InterfaceIndex,
+        ..Default::default()
+    };
+    if unsafe { ip::GetIpInterfaceEntry(&mut iface) } != NO_ERROR
+        || !iface.Connected
+        || iface.DisableDefaultRoutes
+    {
+        return None;
+    }
+    let metric = u64::from(row.Metric) + u64::from(iface.Metric);
+    Some((metric, row.InterfaceIndex, gateway))
+}
+
+/// Вызывается до добавления адресов и маршрутов RouteX.
+pub fn endpoint_route(endpoint: Ipv4Addr) -> anyhow::Result<Route> {
+    let mut table = std::ptr::null_mut();
+    let status = unsafe { ip::GetIpForwardTable2(AF_INET, &mut table) };
+    if status != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(status as i32).into());
+    }
+    // GetIpForwardTable2 возвращает выделенный блок с NumEntries строками
+    // переменной длины массива Table. Сохраняем только скопированные значения.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast::<ip::MIB_IPFORWARD_ROW2>(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let best = rows.iter().filter_map(physical_default).min();
+    unsafe { ip::FreeMibTable(table.cast()) };
+    let (_, interface, gateway) =
+        best.ok_or_else(|| anyhow::anyhow!("No active physical IPv4 default gateway"))?;
+    Ok(Route {
+        network: endpoint,
+        prefix: 32,
+        interface,
+        gateway,
+    })
+}
+
+/// Не перезаписываем чужие /32. Если Windows предпочитает другой путь,
+/// подключение должно завершиться до отправки первого пакета.
+pub fn verify_endpoint(route: Route) -> anyhow::Result<()> {
+    let mut best = ip::MIB_IPFORWARDROW::default();
+    let destination = u32::from_ne_bytes(route.network.octets());
+    let status = unsafe { ip::GetBestRoute(destination, 0, &mut best) };
+    if status != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(status as i32).into());
+    }
+    anyhow::ensure!(
+        best.dwForwardDest == destination
+            && best.dwForwardMask == u32::MAX
+            && best.dwForwardIfIndex == route.interface
+            && best.dwForwardNextHop.to_ne_bytes() == route.gateway.octets(),
+        "WireGuard endpoint is not routed through the original gateway"
+    );
+    Ok(())
 }
