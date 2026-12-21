@@ -30,13 +30,19 @@ fn udp_sender(version: u8, data: &[u8]) -> Option<(u32, Ipv4Addr)> {
     Some((pid, addr.into()))
 }
 
-#[derive(Default)]
 struct Observations {
     pids: HashSet<u32>,
     pending: HashSet<(u32, Ipv4Addr)>,
 }
 
 impl Observations {
+    fn new(pids: &HashSet<u32>) -> Self {
+        Self {
+            pids: pids.clone(),
+            pending: HashSet::new(),
+        }
+    }
+
     fn record(&mut self, pid: u32, ip: Ipv4Addr) {
         if self.pids.contains(&pid) {
             self.pending.insert((pid, ip));
@@ -127,7 +133,7 @@ mod win {
             }
             if self.udp.is_none() && Instant::now() >= self.retry_after {
                 self.retry_after = Instant::now() + Duration::from_secs(30);
-                match UdpTrace::start() {
+                match UdpTrace::start(&pids) {
                     Ok(trace) => self.udp = Some(trace),
                     Err(err) => log::warn!("Discord UDP tracking unavailable (ETW): {err}"),
                 }
@@ -317,7 +323,7 @@ mod win {
     }
 
     impl UdpTrace {
-        fn start() -> io::Result<Self> {
+        fn start(pids: &HashSet<u32>) -> io::Result<Self> {
             let owner = claim_trace()?;
             let mut name: Vec<_> = TRACE_NAME.encode_utf16().collect();
             let mut props = Properties::new();
@@ -337,7 +343,8 @@ mod win {
                 controller,
                 consumer: None,
                 worker: None,
-                events: Arc::default(),
+                // ProcessTrace may deliver a send before the first poll.
+                events: Arc::new(Mutex::new(Observations::new(pids))),
             };
             let events = Arc::clone(&trace.events);
             let (opened, ready) = mpsc::channel();
@@ -457,9 +464,18 @@ mod tests {
     }
 
     #[test]
+    fn first_send_can_arrive_before_the_monitor_polls() {
+        let current = HashSet::from([42]);
+        let mut events = Observations::new(&current);
+        let voice = Ipv4Addr::new(104, 29, 42, 3);
+        events.record(42, voice);
+        events.record(7, Ipv4Addr::new(104, 29, 42, 4));
+        assert_eq!(events.poll(&current), HashSet::from([voice]));
+    }
+
+    #[test]
     fn only_keep_distinct_destinations_of_current_discord_processes() {
-        let mut events = Observations::default();
-        events.poll(&HashSet::from([1, 2]));
+        let mut events = Observations::new(&HashSet::from([1, 2]));
         let voice = Ipv4Addr::new(104, 29, 42, 3);
         events.record(1, voice);
         events.record(1, voice);
