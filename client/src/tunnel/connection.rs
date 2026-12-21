@@ -10,19 +10,22 @@ use std::{
 };
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
+// The worker publishes ACTIVE before checking EXIT. The close handler does
+// the reverse. Both stores and loads need a single order: acquire/release
+// alone allows both threads to read false and skip the shutdown handshake.
 static EXIT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn exit_requested() -> bool {
-    EXIT.load(Ordering::Acquire)
+    EXIT.load(Ordering::SeqCst)
 }
 
 unsafe extern "system" fn console_close(_: u32) -> i32 {
     // The OS may terminate the process as soon as a close handler returns.
     // The worker does the cleanup. Do not take its locks on this thread.
-    EXIT.store(true, Ordering::Release);
+    EXIT.store(true, Ordering::SeqCst);
     for _ in 0..200 {
-        if !ACTIVE.load(Ordering::Acquire) {
+        if !ACTIVE.load(Ordering::SeqCst) {
             break;
         }
         thread::sleep(Duration::from_millis(20));
@@ -43,7 +46,7 @@ struct Active;
 
 impl Drop for Active {
     fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Release);
+        ACTIVE.store(false, Ordering::SeqCst);
     }
 }
 
@@ -61,7 +64,7 @@ impl Connection {
         let worker = thread::Builder::new()
             .name("WireGuard".into())
             .spawn(move || {
-                ACTIVE.store(true, Ordering::Release);
+                ACTIVE.store(true, Ordering::SeqCst);
                 let _active = Active;
                 if exit_requested() {
                     return Ok(());
