@@ -1,6 +1,6 @@
 use super::{
     engine::{Engine, Input, Output},
-    ip,
+    ip, PacketWriter,
 };
 use crate::{
     config::Config,
@@ -159,53 +159,55 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
     }
     socket.connect(config.server_addr)?;
     event = ReadEvent::new(&socket)?;
-    let allocation_failures = std::cell::Cell::new(0u8);
-    let write = |packet: Output<'_>| -> Result<()> {
-        match packet {
-            Output::Network(data) => {
-                if let Err(err) = socket.send(data) {
-                    if err.kind() != io::ErrorKind::WouldBlock
-                        && err.raw_os_error() != Some(WSAENOBUFS)
-                    {
-                        return Err(err.into());
-                    }
-                    // A saturated nonblocking socket may drop a datagram. The
-                    // WireGuard timer will retransmit a lost handshake.
-                }
-            }
-            Output::Adapter(data) => {
-                // wintun 0.4 returns a localized string for a full ring. Tolerate
-                // isolated drops without masking a persistently broken adapter.
-                let mut packet = match session.allocate_send_packet(data.len().try_into()?) {
-                    Ok(packet) => packet,
-                    Err(err) if allocation_failures.get() < 7 => {
-                        if allocation_failures.get() == 0 {
-                            log::warn!("Wintun packet allocation failed: {err}");
-                        }
-                        allocation_failures.set(allocation_failures.get() + 1);
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err.into()),
-                };
-                allocation_failures.set(0);
-                packet.bytes_mut().copy_from_slice(data);
-                session.send_packet(packet);
-            }
+    let mut network_out = PacketWriter::new(|data| match socket.send(data) {
+        Ok(n) if n == data.len() => Ok(true),
+        Ok(_) => anyhow::bail!("Incomplete UDP datagram"),
+        Err(err)
+            if err.kind() == io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(WSAENOBUFS) =>
+        {
+            Ok(false)
         }
-        Ok(())
-    };
+        Err(err) => Err(err.into()),
+    });
+    let mut blocked_since = None;
+    let mut adapter_out = PacketWriter::new(|data| {
+        // wintun 0.4 reports a full ring as a localized string. Retry by
+        // elapsed time: a single network burst can contain hundreds of packets.
+        let mut packet = match session.allocate_send_packet(data.len().try_into()?) {
+            Ok(packet) => packet,
+            Err(err) => {
+                let since = blocked_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(2) {
+                    return Err(err.into());
+                }
+                return Ok(false);
+            }
+        };
+        blocked_since = None;
+        packet.bytes_mut().copy_from_slice(data);
+        session.send_packet(packet);
+        Ok(true)
+    });
 
     if stopping() {
         return Ok(());
     }
     let mut network = vec![0u8; u16::MAX as usize];
-    engine.process(Input::Start, write)?;
     monitor = Monitor::start()?;
-    let mut next_tick = Instant::now() + TICK;
+    let mut start = Some(Input::Start);
+    let mut next_tick = Instant::now();
     let mut next_renewal = Instant::now() + Duration::from_secs(30);
     while !stopping() {
-        if Instant::now() >= next_tick {
-            engine.process(Input::Timer, write)?;
+        let now = Instant::now();
+        network_out.retry(now)?;
+        adapter_out.retry(now)?;
+        let mut write = |packet: Output<'_>| match packet {
+            Output::Network(data) => network_out.write(data),
+            Output::Adapter(data) => adapter_out.write(data),
+        };
+        if now >= next_tick {
+            engine.process(start.take().unwrap_or(Input::Timer), &mut write)?;
             next_tick = Instant::now() + TICK;
             connected.store(engine.connected(), Ordering::Release);
             if Instant::now() >= next_renewal {
@@ -222,7 +224,7 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
         // At most one packet per direction before checking the clock and stop signal.
         let mut idle = true;
         if let Some(packet) = session.try_receive()? {
-            engine.process(Input::Adapter(packet.bytes()), write)?;
+            engine.process(Input::Adapter(packet.bytes()), &mut write)?;
             idle = false;
         }
         match socket.recv(&mut network) {
@@ -234,10 +236,13 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
                     || matches!(err.raw_os_error(), Some(WSAECONNRESET | WSAENETRESET)) =>
             {
                 if idle {
+                    let wake = next_tick
+                        .min(network_out.retry_at.unwrap_or(next_tick))
+                        .min(adapter_out.retry_at.unwrap_or(next_tick));
                     event.wait(
                         &socket,
                         &session,
-                        next_tick.saturating_duration_since(Instant::now()),
+                        wake.saturating_duration_since(Instant::now()),
                     )?;
                 }
             }
