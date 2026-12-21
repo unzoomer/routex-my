@@ -1,5 +1,7 @@
 mod discord;
 #[cfg(windows)]
+pub use discord::recover_trace;
+#[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
 pub use monitor::Monitor;

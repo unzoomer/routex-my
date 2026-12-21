@@ -26,6 +26,7 @@ use tray_icon::{
 fn main() -> anyhow::Result<()> {
     env_logger::init();
     tunnel::install_exit_handler();
+    routing::recover_trace();
 
     let cfg = config::Config::load_or_create()?;
 

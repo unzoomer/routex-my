@@ -5,6 +5,8 @@
 use std::{collections::HashSet, ffi::OsStr, net::Ipv4Addr};
 
 #[cfg(windows)]
+pub use win::recover_trace;
+#[cfg(windows)]
 pub(super) use win::DiscordMonitor;
 
 fn is_discord(name: &OsStr) -> bool {
@@ -56,22 +58,27 @@ mod win {
     use std::{
         io,
         mem::{offset_of, size_of, size_of_val},
-        ptr::null,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+        ptr::{from_mut, null},
         sync::{mpsc, Arc, Mutex},
         thread,
         time::{Duration, Instant},
     };
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
     use windows_sys::{
-        core::GUID,
+        core::{w, GUID},
         Win32::{
-            Foundation::{ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+            Foundation::{
+                GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_CTX_CLOSE_PENDING,
+                ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_SUCCESS,
+                ERROR_WMI_INSTANCE_NOT_FOUND,
+            },
             NetworkManagement::IpHelper::{
                 GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
                 MIB_TCP_STATE_SYN_SENT, TCP_TABLE_OWNER_PID_CONNECTIONS,
             },
             Networking::WinSock::AF_INET,
-            System::Diagnostics::Etw::*,
+            System::{Diagnostics::Etw::*, Threading::CreateMutexW},
         },
     };
 
@@ -198,6 +205,11 @@ mod win {
     }
 
     impl Properties {
+        fn as_mut_ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
+            // ETW also writes past the first field into the inline name buffer.
+            from_mut(self).cast()
+        }
+
         fn new() -> Self {
             Self {
                 inner: EVENT_TRACE_PROPERTIES {
@@ -215,7 +227,89 @@ mod win {
         }
     }
 
+    const TRACE_GUID: GUID = GUID::from_u128(0xf2412f38_fa87_4809_baa0_0e309683e94c);
+    const TRACE_NAME: &str = "RouteX-Discord-UDP\0";
+
+    fn same_guid(a: GUID, b: GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+
+    fn stop_trace(controller: CONTROLTRACE_HANDLE) -> io::Result<()> {
+        let mut props = Properties::new();
+        props.inner.Wnode.Guid = TRACE_GUID;
+        let code = unsafe {
+            ControlTraceW(
+                controller,
+                null(),
+                props.as_mut_ptr(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+        // On ERROR_MORE_DATA the session has already been stopped.
+        match code {
+            ERROR_SUCCESS | ERROR_MORE_DATA | ERROR_WMI_INSTANCE_NOT_FOUND => Ok(()),
+            _ => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+
+    fn orphan_handle(header: &WNODE_HEADER) -> io::Result<CONTROLTRACE_HANDLE> {
+        // On successful QUERY, HistoricalContext is the session handle.
+        let value = unsafe { header.Anonymous1.HistoricalContext };
+        if !same_guid(header.Guid, TRACE_GUID) || value == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "ETW name belongs to an unknown session",
+            ));
+        }
+        Ok(CONTROLTRACE_HANDLE { Value: value })
+    }
+
+    // Unlike the system trace, a non-inheritable kernel handle is closed on
+    // process death. Only the creator of this named object may reclaim a trace.
+    fn claim_trace() -> io::Result<OwnedHandle> {
+        let raw = unsafe { CreateMutexW(null(), 0, w!("Global\\RouteX-Discord-UDP-Owner")) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: CreateMutexW returned a new, non-null handle for this process.
+        let owner = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if exists {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another RouteX instance owns the UDP trace",
+            ));
+        }
+
+        let name: Vec<_> = TRACE_NAME.encode_utf16().collect();
+        let mut props = Properties::new();
+        let code = unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE::default(),
+                name.as_ptr(),
+                props.as_mut_ptr(),
+                EVENT_TRACE_CONTROL_QUERY,
+            )
+        };
+        match code {
+            ERROR_WMI_INSTANCE_NOT_FOUND => {}
+            ERROR_SUCCESS => stop_trace(orphan_handle(&props.inner.Wnode)?)?,
+            _ => return Err(io::Error::from_raw_os_error(code as i32)),
+        }
+        Ok(owner)
+    }
+
+    // Run before loading the config, even if Discord has since been closed.
+    pub fn recover_trace() {
+        if let Err(err) = claim_trace() {
+            if err.kind() != io::ErrorKind::WouldBlock {
+                log::warn!("Discord ETW recovery: {err}");
+            }
+        }
+    }
+
     struct UdpTrace {
+        _owner: OwnedHandle,
         controller: CONTROLTRACE_HANDLE,
         consumer: Option<PROCESSTRACE_HANDLE>,
         worker: Option<thread::JoinHandle<()>>,
@@ -224,22 +318,22 @@ mod win {
 
     impl UdpTrace {
         fn start() -> io::Result<Self> {
-            let mut name: Vec<_> = format!("RouteX-Discord-UDP-{}\0", std::process::id())
-                .encode_utf16()
-                .collect();
+            let owner = claim_trace()?;
+            let mut name: Vec<_> = TRACE_NAME.encode_utf16().collect();
             let mut props = Properties::new();
-            props.inner.Wnode.Guid = GUID::from_u128(rand::random());
+            props.inner.Wnode.Guid = TRACE_GUID;
             props.inner.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
             props.inner.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
             props.inner.FlushTimer = 1;
             let mut controller = CONTROLTRACE_HANDLE::default();
-            let code = unsafe { StartTraceW(&mut controller, name.as_ptr(), &mut props.inner) };
+            let code = unsafe { StartTraceW(&mut controller, name.as_ptr(), props.as_mut_ptr()) };
             if code != ERROR_SUCCESS {
                 return Err(io::Error::from_raw_os_error(code as i32));
             }
 
             // From here on, every failed startup path also stops our session.
             let mut trace = Self {
+                _owner: owner,
                 controller,
                 consumer: None,
                 worker: None,
@@ -278,20 +372,14 @@ mod win {
     impl Drop for UdpTrace {
         fn drop(&mut self) {
             // Always stop by our own handle. Never take over another logger.
-            let mut props = Properties::new();
-            let code = unsafe {
-                ControlTraceW(
-                    self.controller,
-                    null(),
-                    &mut props.inner,
-                    EVENT_TRACE_CONTROL_STOP,
-                )
-            };
-            if code != ERROR_SUCCESS {
-                log::warn!("Discord UDP ControlTraceW(STOP): {code}");
+            if let Err(err) = stop_trace(self.controller) {
+                log::warn!("Discord UDP ControlTraceW(STOP): {err}");
             }
             if let Some(consumer) = self.consumer.take() {
-                unsafe { CloseTrace(consumer) };
+                let code = unsafe { CloseTrace(consumer) };
+                if !matches!(code, ERROR_SUCCESS | ERROR_CTX_CLOSE_PENDING) {
+                    log::warn!("Discord UDP CloseTrace: {code}");
+                }
             }
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
@@ -306,10 +394,7 @@ mod win {
         let provider = event.EventHeader.ProviderId;
         let descriptor = event.EventHeader.EventDescriptor;
         if descriptor.Opcode as u32 != EVENT_TRACE_TYPE_SEND
-            || provider.data1 != UdpIpGuid.data1
-            || provider.data2 != UdpIpGuid.data2
-            || provider.data3 != UdpIpGuid.data3
-            || provider.data4 != UdpIpGuid.data4
+            || !same_guid(provider, UdpIpGuid)
             || event.UserData.is_null()
             || event.UserContext.is_null()
         {
@@ -324,6 +409,17 @@ mod win {
                 state.record(pid, ip);
             }
         }
+    }
+
+    #[test]
+    fn recovery_requires_both_routex_guid_and_a_session_handle() {
+        let mut header = WNODE_HEADER::default();
+        header.Anonymous1.HistoricalContext = 42;
+        assert!(orphan_handle(&header).is_err());
+        header.Guid = TRACE_GUID;
+        assert_eq!(orphan_handle(&header).unwrap().Value, 42);
+        header.Anonymous1.HistoricalContext = 0;
+        assert!(orphan_handle(&header).is_err());
     }
 }
 
