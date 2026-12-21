@@ -30,7 +30,8 @@ struct RegisterResponse {
 }
 
 fn parse_registration(response: &[u8]) -> Result<Ipv4Addr> {
-    let reply: RegisterResponse = serde_json::from_slice(response)?;
+    let reply: RegisterResponse = serde_json::from_slice(response)
+        .map_err(|_| anyhow::anyhow!("Invalid WireGuard registration response"))?;
     ensure!(reply.success, "WireGuard registration failed");
     ensure!(in_pool(reply.client_ip), "Invalid WireGuard client address");
     Ok(reply.client_ip)
@@ -104,26 +105,11 @@ fn decode_key(encoded: &str) -> Result<[u8; 32]> {
 
 #[cfg(windows)]
 fn register_key(public_key: &str) -> Result<Vec<u8>> {
-    let body = serde_json::json!({ "public_key": public_key }).to_string();
-    let output = std::process::Command::new("curl.exe")
-        .args([
-            "--silent",
-            "--fail",
-            "--max-time",
-            "10",
-            "--header",
-            "Content-Type: application/json",
-            "--data",
-            &body,
-            "http://139.100.219.5:8080/api/register",
-        ])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "Registration request failed ({})",
-        output.status
-    );
-    Ok(output.stdout)
+    crate::http::post_json(
+        "http://139.100.219.5:8080/api/register",
+        serde_json::json!({ "public_key": public_key }),
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -143,6 +129,7 @@ mod tests {
             "10.0.0.0",
             "10.0.0.1",
             "10.0.0.255",
+            "10.0.0.2/32",
             "10.1.0.2",
             "bad",
             "::1",

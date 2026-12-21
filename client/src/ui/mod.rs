@@ -109,24 +109,19 @@ impl RouteXApp {
         }
     }
 
+    fn auth_request(url: &str, email: &str, password: &str) -> Result<serde_json::Value, String> {
+        // Auth returns a JSON explanation on HTTP 4xx too.
+        let response = crate::http::post_json(
+            url,
+            serde_json::json!({ "email": email, "password": password }),
+            false,
+        )
+        .map_err(|err| err.to_string())?;
+        serde_json::from_slice(&response).map_err(|_| "Server error".to_string())
+    }
+
     fn do_login(email: &str, password: &str) -> Result<String, String> {
-        let body = format!(r#"{{"email":"{}","password":"{}"}}"#, email, password);
-        let output = std::process::Command::new("curl")
-            .args([
-                "-s",
-                "-X",
-                "POST",
-                "http://139.100.219.5:8081/auth/login",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body,
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value =
-            serde_json::from_str(&text).map_err(|_| "Server error".to_string())?;
+        let json = Self::auth_request("http://139.100.219.5:8081/auth/login", email, password)?;
         if let Some(token) = json["token"].as_str() {
             Ok(token.to_string())
         } else if let Some(err) = json["error"].as_str() {
@@ -137,23 +132,7 @@ impl RouteXApp {
     }
 
     fn do_register(email: &str, password: &str) -> Result<(), String> {
-        let body = format!(r#"{{"email":"{}","password":"{}"}}"#, email, password);
-        let output = std::process::Command::new("curl")
-            .args([
-                "-s",
-                "-X",
-                "POST",
-                "http://139.100.219.5:8081/auth/register",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                &body,
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value =
-            serde_json::from_str(&text).map_err(|_| "Server error".to_string())?;
+        let json = Self::auth_request("http://139.100.219.5:8081/auth/register", email, password)?;
         if json["message"].as_str().is_some() {
             Ok(())
         } else if let Some(err) = json["error"].as_str() {
@@ -343,10 +322,9 @@ impl eframe::App for RouteXApp {
                             );
 
                             if login_btn.clicked() {
-                                let email = self.auth_email.clone();
-                                let password = self.auth_password.clone();
-                                match Self::do_login(&email, &password) {
+                                match Self::do_login(&self.auth_email, &self.auth_password) {
                                     Ok(token) => {
+                                        self.auth_password.clear();
                                         self.auth_token = Some(token);
                                         self.auth_screen = false;
                                         self.logged_in = true;
@@ -357,9 +335,7 @@ impl eframe::App for RouteXApp {
                             }
 
                             if reg_btn.clicked() {
-                                let email = self.auth_email.clone();
-                                let password = self.auth_password.clone();
-                                match Self::do_register(&email, &password) {
+                                match Self::do_register(&self.auth_email, &self.auth_password) {
                                     Ok(_) => self.auth_error = "Registered! Now login.".to_string(),
                                     Err(e) => self.auth_error = e,
                                 }

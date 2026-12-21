@@ -3,6 +3,8 @@ mod config;
 #[cfg(windows)]
 mod games;
 #[cfg(windows)]
+mod http;
+#[cfg(windows)]
 mod latency;
 #[cfg(any(windows, test))]
 mod routing;
