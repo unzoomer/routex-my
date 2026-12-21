@@ -51,9 +51,9 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 // публичный ключ -> назначенный IP (без /32). Это источник правды
 // вместо счётчика в памяти, который сбрасывался при рестарте.
 func peerIPs() (map[string]string, error) {
-	out, err := exec.Command("wg", "show", "wg0", "allowed-ips").CombinedOutput()
+	out, err := exec.Command("wg", "show", "wg0", "allowed-ips").Output()
 	if err != nil {
-		return nil, fmt.Errorf("wg show: %v (%s)", err, out)
+		return nil, fmt.Errorf("wg show: %w", err)
 	}
 	result := make(map[string]string)
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -129,7 +129,7 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 	// Повторная регистрация того же ключа — возвращаем уже выданный IP,
 	// не плодим дубли пиров.
 	if ip, ok := peers[req.PublicKey]; ok {
-		log.Printf("[api] peer %s... already registered with %s", req.PublicKey[:8], ip)
+		log.Printf("[api] peer already registered with %s", ip)
 		writeJSON(w, http.StatusOK, RegisterResponse{
 			Success:  true,
 			Message:  "already registered",
@@ -152,8 +152,8 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		"peer", req.PublicKey,
 		"allowed-ips", clientIP+"/32",
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		log.Printf("[api] wg set error: %v, output: %s", err, out)
+	if err := cmd.Run(); err != nil {
+		log.Printf("[api] wg set error: %v", err)
 		writeJSON(w, http.StatusInternalServerError, RegisterResponse{
 			Success: false,
 			Message: "failed to register key",
@@ -162,11 +162,11 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Фиксируем пира в /etc/wireguard/wg0.conf, чтобы пережил рестарт.
-	if out, err := exec.Command("wg-quick", "save", "wg0").CombinedOutput(); err != nil {
-		log.Printf("[api] wg-quick save error: %v, output: %s", err, out)
+	if err := exec.Command("wg-quick", "save", "wg0").Run(); err != nil {
+		log.Printf("[api] wg-quick save error: %v", err)
 	}
 
-	log.Printf("[api] Registered peer %s... with IP %s", req.PublicKey[:8], clientIP)
+	log.Printf("[api] Registered peer with IP %s", clientIP)
 
 	writeJSON(w, http.StatusOK, RegisterResponse{
 		Success:  true,
