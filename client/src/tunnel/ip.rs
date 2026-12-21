@@ -7,8 +7,8 @@ use windows_sys::Win32::{
     },
     NetworkManagement::IpHelper as ip,
     Networking::WinSock::{
-        IpDadStatePreferred, IpPrefixOriginManual, IpSuffixOriginManual, AF_INET, IN_ADDR,
-        IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
+        IpDadStatePreferred, IpDadStateTentative, IpPrefixOriginManual, IpSuffixOriginManual,
+        AF_INET, IN_ADDR, IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
     },
 };
 
@@ -90,6 +90,26 @@ fn address_row(interface: u32, address: Ipv4Addr) -> ip::MIB_UNICASTIPADDRESS_RO
 pub fn add_address(interface: u32, address: Ipv4Addr) -> io::Result<bool> {
     let row = address_row(interface, address);
     created(unsafe { ip::CreateUnicastIpAddressEntry(&row) })
+}
+
+// CreateUnicastIpAddressEntry can succeed before duplicate address detection
+// completes. Also check the prefix and source eligibility of any existing row.
+pub fn address_ready(interface: u32, address: Ipv4Addr) -> io::Result<bool> {
+    let mut row = address_row(interface, address);
+    let status = unsafe { ip::GetUnicastIpAddressEntry(&mut row) };
+    if status != NO_ERROR {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if row.OnLinkPrefixLength != 32 || row.SkipAsSource {
+        return Err(io::Error::other("Wintun needs a usable IPv4 /32 source"));
+    }
+    if row.DadState == IpDadStateTentative {
+        return Ok(false);
+    }
+    if row.DadState != IpDadStatePreferred {
+        return Err(io::Error::other("Wintun IPv4 address is not usable"));
+    }
+    Ok(true)
 }
 
 pub fn remove_address(interface: u32, address: Ipv4Addr) -> io::Result<()> {

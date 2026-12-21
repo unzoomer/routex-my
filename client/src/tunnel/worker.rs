@@ -134,6 +134,17 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
     // Release routes and the address before waiting for ETW to finish on shutdown.
     let monitor;
     let _address = AdapterConfig::install(interface, config.client_ip)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ip::address_ready(interface, config.client_ip)? {
+        if stopping() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "Wintun IPv4 address still tentative"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let mut routes = Routes::new(ip::WindowsTable, interface, *config.server_addr.ip());
     routes.pin_endpoint(endpoint)?;
     routes.server_subnet()?;
@@ -211,6 +222,10 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
             next_tick = Instant::now() + TICK;
             connected.store(engine.connected(), Ordering::Release);
             if Instant::now() >= next_renewal {
+                anyhow::ensure!(
+                    ip::address_ready(interface, config.client_ip)?,
+                    "Wintun IPv4 address no longer ready"
+                );
                 routes.renew()?;
                 next_renewal = Instant::now() + Duration::from_secs(30);
             }
