@@ -305,4 +305,41 @@ mod tests {
             assert_eq!(row.NextHop.Ipv4.sin_addr.S_un.S_addr, 0);
         }
     }
+
+    /// Run explicitly in an elevated, isolated Windows environment. Only changes
+    /// a TEST-NET host route. No datagrams are sent during the test.
+    #[test]
+    #[ignore = "requires Windows administrator rights and about five minutes"]
+    fn windows_renews_and_expires_a_real_route() -> anyhow::Result<()> {
+        use std::{thread::sleep, time::Duration};
+
+        struct Cleanup(Route);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = WindowsTable.remove(self.0);
+            }
+        }
+
+        let route = endpoint_route(Ipv4Addr::new(192, 0, 2, 123))?;
+        anyhow::ensure!(WindowsTable.add(route)?, "test route already exists");
+        let _cleanup = Cleanup(route);
+        let row = route.row();
+        for _ in 0..5 {
+            sleep(Duration::from_secs(30));
+            anyhow::ensure!(WindowsTable.renew(route)?, "route lost before renewal");
+        }
+        // Check the actual table, not just the stored ownership information.
+        sleep(Duration::from_secs(90));
+        anyhow::ensure!(still_owned(&row)?, "last renewal did not extend the route");
+        for _ in 0..12 {
+            sleep(Duration::from_secs(5));
+            let mut query = row;
+            match unsafe { ip::GetIpForwardEntry2(&mut query) } {
+                ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => return Ok(()),
+                NO_ERROR => {}
+                code => return Err(io::Error::from_raw_os_error(code as i32).into()),
+            }
+        }
+        anyhow::bail!("route still present 150 seconds after the last renewal")
+    }
 }

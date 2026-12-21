@@ -230,11 +230,15 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
                 routes.renew()?;
                 next_renewal = Instant::now() + Duration::from_secs(30);
             }
-            if let Some(ips) = monitor.poll()? {
-                // A previously existing temporary pin may have expired.
-                routes.pin_endpoint(endpoint)?;
-                ip::verify_endpoint(endpoint)?;
-                routes.update_discord(ips, engine.connected(), Instant::now());
+            if let Some(state) = monitor.poll()? {
+                // The pin can disappear between renewals, including on resume.
+                // Retry a missing row once. A competing better route still fails closed.
+                if ip::verify_endpoint(endpoint).is_err() {
+                    routes.renew()?;
+                    routes.pin_endpoint(endpoint)?;
+                    ip::verify_endpoint(endpoint)?;
+                }
+                routes.update_discord(state, engine.connected(), Instant::now());
             }
         }
         // At most one packet per direction before checking the clock and stop signal.
