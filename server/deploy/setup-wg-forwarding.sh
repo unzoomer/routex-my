@@ -22,12 +22,41 @@ if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
     echo 'wg0 has no valid UDP listen port.' >&2
     exit 1
 fi
-wan=$(ip -4 route show default | awk '
-    $1 == "default" {
-        for (i = 2; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }
-    }')
-if [[ -z $wan || $wan == wg0 || $wan == lo ]]; then
-    echo 'No usable external interface in the default IPv4 route.' >&2
+# Ask the kernel to resolve an off-link destination. This sends no packets.
+wan=$(ip -4 route get 192.0.2.1 | awk '
+    NR == 1 { for (i = 2; i < NF; i++) if ($i == "dev") print $(i + 1) }')
+if [[ ! $wan =~ ^[[:alnum:]_.-]+$ || $wan == wg0 || $wan == lo ]]; then
+    echo 'No usable external interface in the IPv4 route lookup.' >&2
+    exit 1
+fi
+
+# Assigning the /24 creates a connected route, which could divert existing
+# management traffic. Check both containing networks and more-specific routes.
+subnet=10.0.0.0/24
+address=10.0.0.1/24
+parents=$(ip -4 -o route show table all match "$subnet")
+children=$(ip -4 -o route show table all root "$subnet")
+if ! awk '
+    !NF || $1 == "default" || $2 == "default" { next }
+    {
+        wg = 0
+        for (i = 1; i < NF; i++) if ($i == "dev") {
+            if ($(i + 1) != "wg0") exit 1
+            wg = 1
+        }
+        if (!wg) exit 1
+    }' <<< "$parents
+$children"; then
+    echo "An existing route outside wg0 overlaps $subnet. Check management access." >&2
+    exit 1
+fi
+current=$(ip -4 -o address show dev wg0 | awk '$3 == "inet" && $4 ~ /^10\.0\.0\./ {print $4}')
+if [[ -n $current && $current != "$address" ]]; then
+    echo "Conflicting address on wg0. Expected $address." >&2
+    exit 1
+fi
+if [[ -z $current && ${SSH_CONNECTION:-} == 10.0.0.* ]]; then
+    echo "SSH client address overlaps $subnet. Refusing to change routes." >&2
     exit 1
 fi
 
@@ -55,9 +84,9 @@ ensure_rule() {
     run iptables -w -t "$table" -I "$chain" 1 "${rule[@]}"
 }
 
-# server/internal/api/api.go reserves .1 and assigns .2 through .254 to peers.
-subnet=10.0.0.0/24
-run ip -4 address replace 10.0.0.1/24 dev wg0
+if [[ -z $current ]]; then
+    run ip -4 address add "$address" dev wg0
+fi
 ensure_rule filter INPUT -i "$wan" -p udp --dport "$port" -j ACCEPT
 ensure_rule filter FORWARD -i wg0 -o "$wan" -s "$subnet" -j ACCEPT
 ensure_rule filter FORWARD -i "$wan" -o wg0 -d "$subnet" \
