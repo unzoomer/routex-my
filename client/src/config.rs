@@ -1,13 +1,16 @@
 use anyhow::{ensure, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use boringtun::x25519;
 use serde::{Deserialize, Serialize};
-use std::{fs, net::Ipv4Addr, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    net::Ipv4Addr,
+    path::Path,
+};
 
 #[cfg(windows)]
-use {
-    base64::{engine::general_purpose::STANDARD, Engine as _},
-    boringtun::x25519,
-    std::net::SocketAddrV4,
-};
+use std::net::SocketAddrV4;
 
 #[cfg(windows)]
 #[derive(Clone)]
@@ -48,10 +51,13 @@ fn load_assignment(
     public_key: &str,
     register: impl FnOnce(&str) -> Result<Vec<u8>>,
 ) -> Result<Ipv4Addr> {
-    if let Some(saved) = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Assignment>(&bytes).ok())
-        .filter(|saved| saved.public_key == public_key && in_pool(saved.client_ip))
+    let saved = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Assignment>(&bytes).ok(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(saved) =
+        saved.filter(|saved| saved.public_key == public_key && in_pool(saved.client_ip))
     {
         return Ok(saved.client_ip);
     }
@@ -65,27 +71,38 @@ fn load_assignment(
     Ok(client_ip)
 }
 
+fn load_identity(
+    dir: &Path,
+    register: impl FnOnce(&str) -> Result<Vec<u8>>,
+) -> Result<([u8; 32], Ipv4Addr)> {
+    let path = dir.join("client.key");
+    let private_key = match fs::read_to_string(&path) {
+        Ok(saved) => decode_key(saved.trim())?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // A simultaneous first launch must never replace another identity.
+            let bytes: [u8; 32] = rand::random();
+            fs::File::create_new(&path)?.write_all(STANDARD.encode(bytes).as_bytes())?;
+            bytes
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let public = x25519::PublicKey::from(&x25519::StaticSecret::from(private_key));
+    let client_ip = load_assignment(
+        &dir.join("client.json"),
+        &STANDARD.encode(public.as_bytes()),
+        register,
+    )?;
+    Ok((private_key, client_ip))
+}
+
 #[cfg(windows)]
 impl Config {
     pub fn load_or_create() -> Result<Self> {
         let dir = dirs::data_local_dir()
-            .unwrap_or_else(|| ".".into())
+            .ok_or_else(|| anyhow::anyhow!("Local application data directory unavailable"))?
             .join("RouteX");
         fs::create_dir_all(&dir)?;
-        let key_path = dir.join("client.key");
-        let private_key = if key_path.try_exists()? {
-            decode_key(fs::read_to_string(&key_path)?.trim())?
-        } else {
-            let bytes: [u8; 32] = rand::random();
-            fs::write(&key_path, STANDARD.encode(bytes))?;
-            bytes
-        };
-        let public = x25519::PublicKey::from(&x25519::StaticSecret::from(private_key));
-        let client_ip = load_assignment(
-            &dir.join("client.json"),
-            &STANDARD.encode(public.as_bytes()),
-            register_key,
-        )?;
+        let (private_key, client_ip) = load_identity(&dir, register_key)?;
         Ok(Self {
             private_key,
             server_addr: "139.100.219.5:51820".parse()?,
@@ -95,10 +112,10 @@ impl Config {
     }
 }
 
-#[cfg(windows)]
 fn decode_key(encoded: &str) -> Result<[u8; 32]> {
     STANDARD
-        .decode(encoded)?
+        .decode(encoded)
+        .map_err(|_| anyhow::anyhow!("Invalid WireGuard key encoding"))?
         .try_into()
         .map_err(|_| anyhow::anyhow!("Invalid WireGuard key length"))
 }
@@ -140,6 +157,38 @@ mod tests {
         assert!(parse_registration(br#"{"success":false,"client_ip":"10.0.0.4"}"#).is_err());
         assert!(parse_registration(br#"{"success":true}"#).is_err());
         assert!(parse_registration(b"not json").is_err());
+    }
+
+    #[test]
+    fn legacy_key_is_reused_and_corrupt_keys_are_never_overwritten() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("routex-{}", rand::random::<u64>()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("client.key");
+        let bytes = [7u8; 32];
+        let saved = format!("{}\r\n", STANDARD.encode(bytes));
+        fs::write(&path, &saved)?;
+        let expected = x25519::PublicKey::from(&x25519::StaticSecret::from(bytes));
+        let (key, ip) = load_identity(&dir, |public| {
+            assert!(public == STANDARD.encode(expected.as_bytes()));
+            Ok(
+                br#"{"success":true,"message":"already registered","client_ip":"10.0.0.3"}"#
+                    .to_vec(),
+            )
+        })?;
+        assert!(key == bytes && fs::read_to_string(&path)? == saved);
+        let cached = load_identity(&dir, |_| panic!("unexpected registration"))?;
+        assert!(cached == (key, ip));
+        fs::write(&path, "broken")?;
+        assert!(load_identity(&dir, |_| panic!("invalid identity")).is_err());
+        assert!(fs::read_to_string(&path)? == "broken");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_cache_is_not_a_missing_assignment() {
+        let directory = std::env::temp_dir();
+        assert!(load_assignment(&directory, "key", |_| panic!("unexpected registration")).is_err());
     }
 
     #[test]
