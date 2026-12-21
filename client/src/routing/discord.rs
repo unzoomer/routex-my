@@ -61,6 +61,7 @@ impl Observations {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::routing::DiscordState;
     use std::{
         io,
         mem::{offset_of, size_of, size_of_val},
@@ -80,8 +81,9 @@ mod win {
                 ERROR_WMI_INSTANCE_NOT_FOUND,
             },
             NetworkManagement::IpHelper::{
-                GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
-                MIB_TCP_STATE_SYN_SENT, TCP_TABLE_OWNER_PID_CONNECTIONS,
+                FreeMibTable, GetExtendedTcpTable, GetUnicastIpAddressTable, MIB_TCPROW_OWNER_PID,
+                MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_SYN_SENT, MIB_UNICASTIPADDRESS_ROW,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
             },
             Networking::WinSock::AF_INET,
             System::{Diagnostics::Etw::*, Threading::CreateMutexW},
@@ -103,7 +105,7 @@ mod win {
             }
         }
 
-        pub fn poll(&mut self) -> HashSet<Ipv4Addr> {
+        pub fn poll(&mut self) -> DiscordState {
             self.processes.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
@@ -119,7 +121,7 @@ mod win {
             if pids.is_empty() {
                 self.udp = None;
                 self.retry_after = Instant::now();
-                return HashSet::new();
+                return DiscordState::Stopped;
             }
 
             // Only keep the system trace running while Discord is present.
@@ -148,8 +150,43 @@ mod win {
             if let Err(err) = add_tcp(&pids, &mut ips) {
                 log::warn!("GetExtendedTcpTable: {err}");
             }
-            ips
+            match local_prefixes() {
+                Ok(local) => DiscordState::Running { ips, local },
+                Err(err) => {
+                    log::warn!("Cannot exclude local IPv4 destinations: {err}");
+                    DiscordState::Stopped
+                }
+            }
         }
+    }
+
+    fn local_prefixes() -> io::Result<Vec<(Ipv4Addr, u8)>> {
+        let mut table = std::ptr::null_mut();
+        let status = unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // SAFETY: IP Helper supplies NumEntries aligned rows for AF_INET.
+        // Copy the addresses before releasing the variable-length table.
+        let rows = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!((*table).Table).cast::<MIB_UNICASTIPADDRESS_ROW>(),
+                (*table).NumEntries as usize,
+            )
+        };
+        let local = rows
+            .iter()
+            .map(|row| {
+                let raw = unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr };
+                let prefix = match row.OnLinkPrefixLength {
+                    n @ 1..=32 => n,
+                    _ => 32,
+                };
+                (Ipv4Addr::from(raw.to_ne_bytes()), prefix)
+            })
+            .collect();
+        unsafe { FreeMibTable(table.cast()) };
+        Ok(local)
     }
 
     fn add_tcp(pids: &HashSet<u32>, ips: &mut HashSet<Ipv4Addr>) -> io::Result<()> {

@@ -29,6 +29,18 @@ pub trait RouteTable {
     fn remove(&mut self, route: Route) -> io::Result<()>;
 }
 
+pub enum DiscordState {
+    Stopped,
+    Running {
+        ips: HashSet<Ipv4Addr>,
+        local: Vec<(Ipv4Addr, u8)>,
+    },
+}
+
+fn in_prefix(address: Ipv4Addr, base: Ipv4Addr, prefix: u8) -> bool {
+    (u32::from(address) ^ u32::from(base)).leading_zeros() >= u32::from(prefix)
+}
+
 pub struct Routes<T: RouteTable> {
     table: T,
     interface: u32,
@@ -51,8 +63,7 @@ impl<T: RouteTable> Routes<T> {
     fn install(&mut self, route: Route) -> io::Result<()> {
         // Guard every route source, including a future prefix covering the endpoint.
         if route.interface == self.interface
-            && (u32::from(route.network) ^ u32::from(self.endpoint)).leading_zeros()
-                >= u32::from(route.prefix)
+            && in_prefix(self.endpoint, route.network, route.prefix)
         {
             return Err(io::Error::other(
                 "WireGuard endpoint would enter the tunnel",
@@ -108,16 +119,23 @@ impl<T: RouteTable> Routes<T> {
         })
     }
 
-    /// Keep discoveries made during a handshake. Stop routing inactive destinations
-    /// after a minute, or immediately when there is no WireGuard session.
-    pub fn update_discord(&mut self, ips: HashSet<Ipv4Addr>, connected: bool, now: Instant) {
-        for ip in ips {
-            if ip != self.endpoint && remote_unicast(ip) {
-                self.recent.insert(ip, now);
+    /// Keep discoveries for a minute while Discord is running. Recheck cached
+    /// destinations too: a network change can bring a public IP on-link.
+    pub fn update_discord(&mut self, state: DiscordState, connected: bool, now: Instant) {
+        match state {
+            DiscordState::Stopped => self.recent.clear(),
+            DiscordState::Running { ips, local } => {
+                for ip in ips {
+                    if ip != self.endpoint && remote_unicast(ip) {
+                        self.recent.insert(ip, now);
+                    }
+                }
+                self.recent.retain(|&ip, seen| {
+                    now.duration_since(*seen) < Duration::from_secs(60)
+                        && !local.iter().any(|&(addr, bits)| in_prefix(ip, addr, bits))
+                });
             }
         }
-        self.recent
-            .retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(60));
         self.owned.retain(|route| {
             if route.interface != self.interface
                 || route.prefix != 32
@@ -350,25 +368,64 @@ mod tests {
             .all(|route| table.removed.contains(route)));
     }
 
+    fn running(ips: HashSet<Ipv4Addr>) -> DiscordState {
+        DiscordState::Running { ips, local: vec![] }
+    }
+
+    #[test]
+    fn public_lan_and_discord_exit_invalidate_cached_routes() {
+        let start = Instant::now();
+        let mut table = Table::default();
+        let mut routes = Routes::new(&mut table, 12, SERVER);
+        routes.pin_endpoint(PIN).unwrap();
+        routes.update_discord(running(HashSet::from([VOICE])), true, start);
+        let host = routes.table.added[1];
+        let local = Ipv4Addr::new(104, 29, 1, 200);
+        let state = DiscordState::Running {
+            ips: HashSet::from([local, VOICE, SERVER]),
+            local: vec![(local, 24)],
+        };
+        routes.update_discord(state, true, start);
+        assert_eq!(routes.table.added, [PIN, host]);
+        assert_eq!(routes.table.removed, [host]);
+        routes.update_discord(running(HashSet::from([VOICE])), true, start);
+        routes.update_discord(DiscordState::Stopped, true, start);
+        routes.update_discord(running(HashSet::new()), true, start);
+        assert_eq!(routes.table.added, [PIN, host, host]);
+        assert_eq!(routes.table.removed, [host, host]);
+    }
+
     #[test]
     fn early_udp_is_routed_after_handshake_and_ages_out_without_touching_pin() {
         let start = Instant::now();
         let mut table = Table::default();
         let mut routes = Routes::new(&mut table, 12, SERVER);
         routes.pin_endpoint(PIN).unwrap();
-        routes.update_discord(HashSet::from([VOICE, SERVER]), false, start);
+        routes.update_discord(running(HashSet::from([VOICE, SERVER])), false, start);
         assert_eq!(routes.table.added, [PIN]);
-        routes.update_discord(HashSet::new(), true, start + Duration::from_secs(2));
+        routes.update_discord(
+            running(HashSet::new()),
+            true,
+            start + Duration::from_secs(2),
+        );
         let host = routes.table.added[1];
         assert_eq!(host.network, VOICE);
-        routes.update_discord(HashSet::new(), true, start + Duration::from_secs(61));
+        routes.update_discord(
+            running(HashSet::new()),
+            true,
+            start + Duration::from_secs(61),
+        );
         assert_eq!(routes.table.removed, [host]);
         routes.update_discord(
-            HashSet::from([VOICE]),
+            running(HashSet::from([VOICE])),
             true,
             start + Duration::from_secs(62),
         );
-        routes.update_discord(HashSet::new(), false, start + Duration::from_secs(63));
+        routes.update_discord(
+            running(HashSet::new()),
+            false,
+            start + Duration::from_secs(63),
+        );
         assert_eq!(routes.table.removed, [host, host]);
     }
 }

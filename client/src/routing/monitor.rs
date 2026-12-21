@@ -1,8 +1,6 @@
-use super::discord::DiscordMonitor;
+use super::{discord::DiscordMonitor, DiscordState};
 use std::{
-    collections::HashSet,
     io,
-    net::Ipv4Addr,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::Duration,
@@ -12,7 +10,7 @@ use std::{
 pub struct Monitor {
     stop: Sender<()>,
     worker: Option<JoinHandle<()>>,
-    destinations: Receiver<HashSet<Ipv4Addr>>,
+    destinations: Receiver<DiscordState>,
 }
 
 impl Monitor {
@@ -42,7 +40,7 @@ impl Monitor {
         })
     }
 
-    pub fn poll(&self) -> io::Result<Option<HashSet<Ipv4Addr>>> {
+    pub fn poll(&self) -> io::Result<Option<DiscordState>> {
         match self.destinations.try_recv() {
             Ok(ips) => Ok(Some(ips)),
             Err(TryRecvError::Empty) => Ok(None),
