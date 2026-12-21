@@ -1,5 +1,5 @@
-use sysinfo::{System, ProcessesToUpdate};
 use std::collections::HashMap;
+use sysinfo::{ProcessesToUpdate, System};
 
 #[derive(Debug, Clone)]
 pub struct Game {
@@ -47,7 +47,9 @@ impl GameDetector {
 
         for game in GAMES {
             for (_pid, process) in self.system.processes() {
-                if process.name().to_string_lossy()
+                if process
+                    .name()
+                    .to_string_lossy()
                     .to_lowercase()
                     .contains(&game.process.to_lowercase())
                 {
@@ -63,7 +65,9 @@ impl GameDetector {
     pub fn find_pid(&mut self, process_name: &str) -> Option<u32> {
         self.refresh();
         for (pid, process) in self.system.processes() {
-            if process.name().to_string_lossy()
+            if process
+                .name()
+                .to_string_lossy()
                 .to_lowercase()
                 .contains(&process_name.to_lowercase())
             {

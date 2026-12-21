@@ -10,9 +10,24 @@ pub struct GameServer {
 }
 
 pub const CS2_SERVERS: &[GameServer] = &[
-    GameServer { game: "CS2", region: "EU-West",    addr: "162.254.197.36",  port: 27015 },
-    GameServer { game: "CS2", region: "EU-Central", addr: "162.254.197.40",  port: 27015 },
-    GameServer { game: "CS2", region: "EU-East",    addr: "162.254.197.42",  port: 27015 },
+    GameServer {
+        game: "CS2",
+        region: "EU-West",
+        addr: "162.254.197.36",
+        port: 27015,
+    },
+    GameServer {
+        game: "CS2",
+        region: "EU-Central",
+        addr: "162.254.197.40",
+        port: 27015,
+    },
+    GameServer {
+        game: "CS2",
+        region: "EU-East",
+        addr: "162.254.197.42",
+        port: 27015,
+    },
 ];
 
 pub struct LatencyMeter;
@@ -20,7 +35,8 @@ pub struct LatencyMeter;
 impl LatencyMeter {
     pub fn udp_ping(addr: &str, port: u16, timeout_ms: u64) -> Option<f32> {
         let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
+        sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
+            .ok()?;
         let target = format!("{}:{}", addr, port);
         let payload = b"\xff\xff\xff\xffTSource Engine Query\x00";
         let start = Instant::now();
@@ -66,10 +82,14 @@ impl LatencyMeter {
         // Парсим просто число перед "ms"
         if let Some(idx) = lower.find("ms") {
             let before = &lower[..idx];
-            let num_str: String = before.chars().rev()
+            let num_str: String = before
+                .chars()
+                .rev()
                 .take_while(|c| c.is_ascii_digit())
                 .collect::<String>()
-                .chars().rev().collect();
+                .chars()
+                .rev()
+                .collect();
             if let Ok(v) = num_str.parse::<f32>() {
                 return Some(v);
             }
