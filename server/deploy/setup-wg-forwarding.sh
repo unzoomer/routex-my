@@ -71,17 +71,26 @@ run() {
 
 # Prepend the exception so a terminal DROP/REJECT cannot shadow it.
 ensure_rule() {
-    local table=$1 chain=$2
+    local table=$1 chain=$2 status error
     shift 2
     local -a rule=("$@" -m comment --comment routex-wg0)
     local -a check=(iptables -w -t "$table" -C "$chain" "${rule[@]}")
+    local -a insert=(iptables -w -t "$table" -I "$chain" 1 "${rule[@]}")
     if "$dry_run"; then
         printf '%q ' "${check[@]}"
-        printf '|| '
-    elif "${check[@]}" 2>/dev/null; then
+        printf '|| { [ "$?" -eq 1 ] && '
+        printf '%q ' "${insert[@]}"
+        printf '; }\n'
+    elif error=$("${check[@]}" 2>&1); then
         return 0
+    else
+        status=$?
+        if (( status != 1 )); then
+            printf 'iptables check failed (%s/%s): %s\n' "$table" "$chain" "$error" >&2
+            return "$status"
+        fi
+        "${insert[@]}"
     fi
-    run iptables -w -t "$table" -I "$chain" 1 "${rule[@]}"
 }
 
 if [[ -z $current ]]; then
