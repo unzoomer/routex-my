@@ -121,6 +121,21 @@ impl Route {
     }
 }
 
+// Windows keys routes by interface, prefix and next hop. The same key may
+// have been reused for an unrelated permanent route after ours expired.
+fn still_owned(row: &ip::MIB_IPFORWARD_ROW2) -> io::Result<bool> {
+    let mut current = *row;
+    match unsafe { ip::GetIpForwardEntry2(&mut current) } {
+        NO_ERROR => Ok(current.Protocol == row.Protocol
+            && current.Metric == row.Metric
+            && !current.Immortal
+            && !current.Publish
+            && current.ValidLifetime <= row.ValidLifetime),
+        ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(false),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
 pub struct WindowsTable;
 
 impl RouteTable for WindowsTable {
@@ -128,16 +143,24 @@ impl RouteTable for WindowsTable {
         created(unsafe { ip::CreateIpForwardEntry2(&route.row()) })
     }
 
-    fn renew(&mut self, route: Route) -> io::Result<()> {
-        let status = unsafe { ip::SetIpForwardEntry2(&route.row()) };
-        if status != NO_ERROR {
-            return Err(io::Error::from_raw_os_error(status as i32));
+    fn renew(&mut self, route: Route) -> io::Result<bool> {
+        let row = route.row();
+        if !still_owned(&row)? {
+            return Ok(false);
         }
-        Ok(())
+        match unsafe { ip::SetIpForwardEntry2(&row) } {
+            NO_ERROR => Ok(true),
+            ERROR_NOT_FOUND | ERROR_FILE_NOT_FOUND => Ok(false),
+            code => Err(io::Error::from_raw_os_error(code as i32)),
+        }
     }
 
     fn remove(&mut self, route: Route) -> io::Result<()> {
-        removed(unsafe { ip::DeleteIpForwardEntry2(&route.row()) })
+        let row = route.row();
+        if still_owned(&row)? {
+            removed(unsafe { ip::DeleteIpForwardEntry2(&row) })?;
+        }
+        Ok(())
     }
 }
 

@@ -24,7 +24,8 @@ pub struct Route {
 pub trait RouteTable {
     /// False means the row already existed and is not ours to delete.
     fn add(&mut self, route: Route) -> io::Result<bool>;
-    fn renew(&mut self, route: Route) -> io::Result<()>;
+    /// False if the row has expired or been replaced.
+    fn renew(&mut self, route: Route) -> io::Result<bool>;
     fn remove(&mut self, route: Route) -> io::Result<()>;
 }
 
@@ -75,8 +76,13 @@ impl<T: RouteTable> Routes<T> {
     }
 
     pub fn renew(&mut self) -> io::Result<()> {
-        for &route in &self.owned {
-            self.table.renew(route)?;
+        // A suspend or adapter reset can outlast the Windows route lifetime.
+        // Recreate missing rows with Create, never take ownership on a collision.
+        for route in self.owned.iter().copied().collect::<Vec<_>>() {
+            if !self.table.renew(route)? {
+                self.owned.remove(&route);
+                self.install(route)?;
+            }
         }
         Ok(())
     }
@@ -166,6 +172,7 @@ mod tests {
         added: Vec<Route>,
         removed: Vec<Route>,
         renewed: Vec<Route>,
+        expired: HashSet<Route>,
         fail_remove: bool,
         preexisting: Option<Ipv4Addr>,
         fail: bool,
@@ -179,9 +186,9 @@ mod tests {
             self.added.push(route);
             Ok(Some(route.network) != self.preexisting)
         }
-        fn renew(&mut self, route: Route) -> io::Result<()> {
+        fn renew(&mut self, route: Route) -> io::Result<bool> {
             self.renewed.push(route);
-            Ok(())
+            Ok(!self.expired.remove(&route))
         }
         fn remove(&mut self, route: Route) -> io::Result<()> {
             self.removed.push(route);
@@ -302,6 +309,24 @@ mod tests {
         }
         assert_eq!(table.removed, [table.added[1]]);
         assert_eq!(table.renewed, table.removed);
+    }
+
+    #[test]
+    fn renewal_recreates_expired_rows_without_claiming_replacements() {
+        let mut table = Table::default();
+        {
+            let mut routes = Routes::new(&mut table, 12, SERVER);
+            routes.pin_endpoint(PIN).unwrap();
+            routes.discord(VOICE).unwrap();
+            routes.table.expired.clone_from(&routes.owned);
+            routes.table.preexisting = Some(VOICE);
+            routes.renew().unwrap();
+            assert_eq!(routes.table.added.len(), 4);
+            routes.renew().unwrap();
+            assert_eq!(routes.table.renewed.len(), 3);
+            assert_eq!(routes.table.renewed.last(), Some(&PIN));
+        }
+        assert_eq!(table.removed, [PIN]);
     }
 
     #[test]
