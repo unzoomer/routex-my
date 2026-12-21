@@ -108,7 +108,12 @@ impl Route {
         row.NextHop = sockaddr(self.gateway);
         row.Protocol = MIB_IPPROTO_NETMGMT;
         row.Metric = 0;
-        // A killed process cannot run Drop. Expire its routes unless renewed.
+        // InitializeIpForwardEntry sets all four flags. These static routes
+        // must never be treated as loopback, advertised or used for autoconfig.
+        row.Loopback = false;
+        row.AutoconfigureAddress = false;
+        row.Publish = false;
+        // Best effort after a crash. Normal shutdown always deletes our rows.
         row.Immortal = false;
         row.ValidLifetime = 120;
         row.PreferredLifetime = row.ValidLifetime;
@@ -219,4 +224,41 @@ pub fn verify_endpoint(route: Route) -> anyhow::Result<()> {
         "WireGuard endpoint is not routed through the original gateway"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_route_is_temporary_static_and_not_advertised() {
+        let route = Route {
+            network: Ipv4Addr::new(104, 29, 1, 2),
+            prefix: 32,
+            interface: 17,
+            gateway: Ipv4Addr::UNSPECIFIED,
+        };
+        let row = route.row();
+        assert_eq!(row.InterfaceIndex, 17);
+        assert_eq!(row.DestinationPrefix.PrefixLength, 32);
+        assert_eq!(row.Protocol, MIB_IPPROTO_NETMGMT);
+        assert_eq!(row.Metric, 0);
+        assert!(!row.Loopback && !row.AutoconfigureAddress && !row.Publish && !row.Immortal);
+        assert_eq!(row.PreferredLifetime, 120);
+        assert_eq!(row.ValidLifetime, 120);
+        // Both socket addresses were explicitly initialized as IPv4.
+        unsafe {
+            assert_eq!(
+                row.DestinationPrefix
+                    .Prefix
+                    .Ipv4
+                    .sin_addr
+                    .S_un
+                    .S_addr
+                    .to_ne_bytes(),
+                route.network.octets()
+            );
+            assert_eq!(row.NextHop.Ipv4.sin_addr.S_un.S_addr, 0);
+        }
+    }
 }
