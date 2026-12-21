@@ -147,7 +147,8 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
     }
     let mut routes = Routes::new(ip::WindowsTable, interface, *config.server_addr.ip());
     routes.pin_endpoint(endpoint)?;
-    routes.server_subnet()?;
+    // The API pool is not a route: 10.0.0.0/24 can be the physical LAN.
+    // Wintun needs only the assigned /32 and observed remote destinations.
     ip::verify_endpoint(endpoint)?;
 
     // Drop the socket first so closesocket cancels WSAEventSelect before
@@ -239,7 +240,9 @@ pub(super) fn run(config: &Config, stop: Receiver<()>, connected: &AtomicBool) -
         // At most one packet per direction before checking the clock and stop signal.
         let mut idle = true;
         if let Some(packet) = session.try_receive()? {
-            engine.process(Input::Adapter(packet.bytes()), &mut write)?;
+            if routes.allows_outbound(packet.bytes(), config.client_ip) {
+                engine.process(Input::Adapter(packet.bytes()), &mut write)?;
+            }
             idle = false;
         }
         match socket.recv(&mut network) {

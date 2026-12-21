@@ -98,13 +98,15 @@ impl<T: RouteTable> Routes<T> {
         Ok(())
     }
 
-    pub fn server_subnet(&mut self) -> io::Result<()> {
-        self.install(Route {
-            network: Ipv4Addr::new(10, 0, 0, 0),
-            prefix: 24,
-            interface: self.interface,
-            gateway: Ipv4Addr::UNSPECIFIED,
-        })
+    /// Wintun can also deliver interface-local Windows traffic (e.g. multicast).
+    /// The peer is registered for exactly one IPv4 /32. Only forward packets
+    /// from that address to destinations accepted by the Discord filter.
+    pub fn allows_outbound(&self, packet: &[u8], source: Ipv4Addr) -> bool {
+        if packet.len() < 20 || packet[0] >> 4 != 4 || packet[12..16] != source.octets() {
+            return false;
+        }
+        let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+        self.recent.contains_key(&dst)
     }
 
     fn discord(&mut self, ip: Ipv4Addr) -> io::Result<()> {
@@ -249,7 +251,7 @@ mod tests {
         let mut table = Table::default();
         {
             let mut routes = Routes::new(&mut table, 12, SERVER);
-            routes.server_subnet().unwrap();
+            routes.pin_endpoint(PIN).unwrap();
             routes.discord(VOICE).unwrap();
             routes.discord(VOICE).unwrap();
         }
@@ -356,7 +358,7 @@ mod tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut routes = Routes::new(&mut table, 12, SERVER);
             routes.pin_endpoint(PIN).unwrap();
-            routes.server_subnet().unwrap();
+            routes.discord(Ipv4Addr::new(104, 29, 1, 3)).unwrap();
             routes.discord(VOICE).unwrap();
             panic!("simulated worker failure");
         }));
@@ -370,6 +372,35 @@ mod tests {
 
     fn running(ips: HashSet<Ipv4Addr>) -> DiscordState {
         DiscordState::Running { ips, local: vec![] }
+    }
+
+    #[test]
+    fn only_observed_remote_ipv4_traffic_from_the_assigned_ip_can_leave_wintun() {
+        let start = Instant::now();
+        let mut table = Table::default();
+        let mut routes = Routes::new(&mut table, 12, SERVER);
+        let source = Ipv4Addr::new(10, 0, 0, 2);
+        let lan = Ipv4Addr::new(10, 0, 0, 1);
+        let group = Ipv4Addr::new(224, 0, 0, 251);
+        routes.update_discord(
+            running(HashSet::from([VOICE, SERVER, lan, group])),
+            true,
+            start,
+        );
+        assert_eq!(routes.table.added.len(), 1);
+        let mut packet = [0; 20];
+        packet[0] = 0x45;
+        packet[12..16].copy_from_slice(&source.octets());
+        for dest in [SERVER, lan, group, Ipv4Addr::new(104, 29, 1, 4)] {
+            packet[16..20].copy_from_slice(&dest.octets());
+            assert!(!routes.allows_outbound(&packet, source));
+        }
+        packet[16..20].copy_from_slice(&VOICE.octets());
+        assert!(routes.allows_outbound(&packet, source));
+        assert!(!routes.allows_outbound(&packet, lan));
+        assert!(!routes.allows_outbound(&packet[..19], source));
+        packet[0] = 0x60;
+        assert!(!routes.allows_outbound(&packet, source));
     }
 
     #[test]
