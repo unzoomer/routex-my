@@ -38,13 +38,15 @@ impl Engine {
         mut write: impl FnMut(Output<'_>) -> Result<()>,
     ) -> Result<()> {
         use TunnResult::*;
+        let receiving = matches!(input, Input::Network(_));
+        let mut awaiting_confirmation = receiving && !self.connected();
         let tun = &mut self.tunnel;
         let dst = &mut self.buffer;
         let mut result = match input {
             Input::Start => tun.format_handshake_initiation(dst, false),
             Input::Timer => match tun.update_timers(dst) {
-                Err(error) => {
-                    log::warn!("WireGuard timer: {error:?}, restarting handshake");
+                Err(WireGuardError::ConnectionExpired) => {
+                    log::warn!("WireGuard connection expired, restarting handshake");
                     tun.format_handshake_initiation(dst, true)
                 }
                 other => other,
@@ -55,31 +57,36 @@ impl Engine {
         };
 
         loop {
-            match result {
+            let sent = match result {
                 WriteToNetwork(packet) => {
                     write(Output::Network(packet))?;
-                    if !matches!(input, Input::Network(_)) {
-                        break;
-                    }
-                    // A handshake reply may release multiple queued IP packets.
-                    result = tun.decapsulate(None, &[], dst);
+                    true
                 }
                 WriteToTunnelV4(packet, _) | WriteToTunnelV6(packet, _) => {
                     write(Output::Adapter(packet))?;
-                    break;
+                    false
                 }
-                Done => break,
-                Err(WireGuardError::ConnectionExpired)
-                    if matches!(input, Input::Network(_) | Input::Adapter(_)) =>
-                {
-                    return self.process(Input::Start, write);
-                }
-                Err(error) if matches!(input, Input::Network(_)) => {
+                Done => false,
+                Err(error) if receiving => {
                     log::debug!("Ignoring invalid WireGuard datagram: {error:?}");
-                    break;
+                    false
                 }
                 Err(error) => bail!("WireGuard error: {error:?}"),
+            };
+            if !receiving || (!sent && !awaiting_confirmation) {
+                break;
             }
+            // In boringtun 0.6 a responder can send only after receiving the
+            // first transport packet (Done for a keepalive, or WriteToTunnel).
+            // Draining before that requeues packets out of order and starts
+            // another handshake. Once confirmed, drain until Done.
+            if awaiting_confirmation {
+                if tun.time_since_last_handshake().is_none() {
+                    break;
+                }
+                awaiting_confirmation = false;
+            }
+            result = tun.decapsulate(None, &[], dst);
         }
         Ok(())
     }
@@ -165,6 +172,50 @@ mod tests {
         assert_eq!(
             step(&mut server, Input::Network(&keepalive.network[0])),
             Packets::default()
+        );
+    }
+
+    #[test]
+    fn peer_initiated_handshake_releases_packets_on_confirmation() {
+        for confirm_with_data in [false, true] {
+            let (mut client, mut server) = pair();
+            // Our own initiation is lost. The peer sends its own in the meantime.
+            step(&mut client, Input::Start);
+            for dst in [3, 4, 5] {
+                step(&mut client, Input::Adapter(&ipv4(dst)));
+            }
+            let init = step(&mut server, Input::Start);
+            let reply = step(&mut client, Input::Network(&init.network[0]));
+            let ack = step(&mut server, Input::Network(&reply.network[0]));
+            let confirmation = if confirm_with_data {
+                step(&mut server, Input::Adapter(&ipv4(2)))
+            } else {
+                ack
+            };
+            let queued = step(&mut client, Input::Network(&confirmation.network[0]));
+            assert!(client.connected());
+            assert_eq!(queued.adapter.len(), usize::from(confirm_with_data));
+            let mut delivered = Vec::new();
+            for packet in queued.network {
+                delivered.extend(step(&mut server, Input::Network(&packet)).adapter);
+            }
+            assert_eq!(delivered, [ipv4(3), ipv4(4), ipv4(5)]);
+        }
+    }
+
+    #[test]
+    fn maximum_adapter_packet_fits_the_transport_buffer() {
+        let (mut client, mut server) = pair();
+        let mut data = ipv4(3);
+        data.resize(u16::MAX as usize, 0);
+        data[2..4].copy_from_slice(&u16::MAX.to_be_bytes());
+        let init = step(&mut client, Input::Adapter(&data));
+        let reply = step(&mut server, Input::Network(&init.network[0]));
+        let tx = step(&mut client, Input::Network(&reply.network[0]));
+        assert_eq!(tx.network[1].len(), data.len() + 32);
+        assert_eq!(
+            step(&mut server, Input::Network(&tx.network[1])).adapter,
+            [data]
         );
     }
 
