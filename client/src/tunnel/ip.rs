@@ -83,7 +83,8 @@ fn address_row(interface: u32, address: Ipv4Addr) -> ip::MIB_UNICASTIPADDRESS_RO
     row.OnLinkPrefixLength = 32;
     row.PrefixOrigin = IpPrefixOriginManual;
     row.SuffixOrigin = IpSuffixOriginManual;
-    row.DadState = IpDadStatePreferred;
+    // Setting Preferred here would opt into optimistic DAD on Windows 10+.
+    // Wait for the stack to report Preferred via GetUnicastIpAddressEntry.
     row
 }
 
