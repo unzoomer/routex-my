@@ -649,7 +649,8 @@ impl eframe::App for RouteXApp {
                                         RichText::new(game.process)
                                             .font(FontId::monospace(9.0))
                                             .color(GRAY),
-                                    );
+                                    )
+                                    .on_hover_text(format!("Порты игры: {:?}", game.ports));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {

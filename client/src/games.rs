@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use sysinfo::{ProcessesToUpdate, System};
 
 #[derive(Debug, Clone)]
@@ -46,7 +45,7 @@ impl GameDetector {
         let mut running = Vec::new();
 
         for game in GAMES {
-            for (_pid, process) in self.system.processes() {
+            for process in self.system.processes().values() {
                 if process
                     .name()
                     .to_string_lossy()
@@ -60,20 +59,5 @@ impl GameDetector {
         }
 
         running
-    }
-
-    pub fn find_pid(&mut self, process_name: &str) -> Option<u32> {
-        self.refresh();
-        for (pid, process) in self.system.processes() {
-            if process
-                .name()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(&process_name.to_lowercase())
-            {
-                return Some(pid.as_u32());
-            }
-        }
-        None
     }
 }

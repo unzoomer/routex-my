@@ -1,3 +1,4 @@
+use crate::routing::{Route, RouteTable};
 use std::{io, net::Ipv4Addr};
 use windows_sys::Win32::{
     Foundation::{
@@ -10,14 +11,6 @@ use windows_sys::Win32::{
         IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN, SOCKADDR_INET,
     },
 };
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct Route {
-    pub network: Ipv4Addr,
-    pub prefix: u8,
-    pub interface: u32,
-    pub gateway: Ipv4Addr,
-}
 
 fn sockaddr(address: Ipv4Addr) -> SOCKADDR_INET {
     SOCKADDR_INET {
@@ -104,12 +97,16 @@ impl Route {
         row.Metric = 0;
         row
     }
+}
 
-    pub fn add(self) -> io::Result<bool> {
-        created(unsafe { ip::CreateIpForwardEntry2(&self.row()) })
+pub struct WindowsTable;
+
+impl RouteTable for WindowsTable {
+    fn add(&mut self, route: Route) -> io::Result<bool> {
+        created(unsafe { ip::CreateIpForwardEntry2(&route.row()) })
     }
 
-    pub fn remove(self) -> io::Result<()> {
-        removed(unsafe { ip::DeleteIpForwardEntry2(&self.row()) })
+    fn remove(&mut self, route: Route) -> io::Result<()> {
+        removed(unsafe { ip::DeleteIpForwardEntry2(&route.row()) })
     }
 }

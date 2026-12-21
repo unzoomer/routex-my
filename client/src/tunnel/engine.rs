@@ -28,6 +28,10 @@ impl Engine {
         }
     }
 
+    pub fn connected(&self) -> bool {
+        self.tunnel.time_since_last_handshake().is_some()
+    }
+
     pub fn process(
         &mut self,
         input: Input<'_>,
@@ -129,6 +133,7 @@ mod tests {
         let (mut client, mut server) = pair();
         let init = step(&mut client, Input::Start);
         assert_eq!(init.network.len(), 1);
+        assert!(!client.connected());
         for dst in [3, 4] {
             assert_eq!(
                 step(&mut client, Input::Adapter(&ipv4(dst))),
@@ -137,6 +142,7 @@ mod tests {
         }
         let reply = step(&mut server, Input::Network(&init.network[0]));
         let queued = step(&mut client, Input::Network(&reply.network[0]));
+        assert!(client.connected());
         assert_eq!(queued.network.len(), 3); // confirmation + both packets
         let mut delivered = Vec::new();
         for packet in queued.network {

@@ -1,8 +1,11 @@
 use super::{
     engine::{Engine, Input, Output},
-    ip::{self, Route},
+    ip,
 };
-use crate::config::Config;
+use crate::{
+    config::Config,
+    routing::{Monitor, Routes},
+};
 use anyhow::{Context, Result};
 use boringtun::{noise::Tunn, x25519};
 use std::{
@@ -27,38 +30,21 @@ struct AdapterConfig {
     interface: u32,
     address: Ipv4Addr,
     owns_address: bool,
-    subnet: Option<Route>,
 }
 
 impl AdapterConfig {
     fn install(interface: u32, address: Ipv4Addr) -> Result<Self> {
         ip::configure_mtu(interface)?;
-        let mut config = Self {
+        Ok(Self {
             interface,
             address,
             owns_address: ip::add_address(interface, address)?,
-            subnet: None,
-        };
-        let route = Route {
-            network: Ipv4Addr::new(10, 0, 0, 0),
-            prefix: 24,
-            interface,
-            gateway: Ipv4Addr::UNSPECIFIED,
-        };
-        if route.add()? {
-            config.subnet = Some(route);
-        }
-        Ok(config)
+        })
     }
 }
 
 impl Drop for AdapterConfig {
     fn drop(&mut self) {
-        if let Some(route) = self.subnet {
-            if let Err(err) = route.remove() {
-                log::warn!("Failed to remove WireGuard subnet: {err}");
-            }
-        }
         if self.owns_address {
             if let Err(err) = ip::remove_address(self.interface, self.address) {
                 log::warn!("Failed to remove Wintun address: {err}");
@@ -136,7 +122,10 @@ pub fn run(config: &Config, stop: Receiver<bool>) -> Result<()> {
     let wintun = unsafe { wintun::load_from_path(dll) }.context("Loading wintun.dll")?;
     let adapter = wintun::Adapter::create(&wintun, "RouteX", "RouteX Tunnel", None)?;
     let session = Arc::new(adapter.start_session(wintun::MAX_RING_CAPACITY)?);
-    let _address = AdapterConfig::install(adapter.get_adapter_index()?, config.client_ip)?;
+    let interface = adapter.get_adapter_index()?;
+    let _address = AdapterConfig::install(interface, config.client_ip)?;
+    let mut routes = Routes::new(ip::WindowsTable, interface, *config.server_addr.ip());
+    routes.server_subnet()?;
 
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(config.server_addr)?;
@@ -157,11 +146,21 @@ pub fn run(config: &Config, stop: Receiver<bool>) -> Result<()> {
 
     let mut network = vec![0u8; u16::MAX as usize];
     engine.process(Input::Start, write)?;
+    let monitor = Monitor::start()?;
     let mut next_tick = Instant::now() + TICK;
     while matches!(stop.try_recv(), Err(TryRecvError::Empty)) {
         if Instant::now() >= next_tick {
             engine.process(Input::Timer, write)?;
             next_tick = Instant::now() + TICK;
+            if let Some(ips) = monitor.poll()? {
+                if engine.connected() {
+                    for ip in ips {
+                        if let Err(err) = routes.discord(ip) {
+                            log::warn!("Cannot route Discord destination {ip}: {err}");
+                        }
+                    }
+                }
+            }
         }
         // At most one packet per direction before checking the clock and stop signal.
         let mut idle = true;

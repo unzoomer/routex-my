@@ -1,0 +1,367 @@
+//! Windows exposes remote TCP addresses by PID, but its UDP table lists local
+//! bindings only. Observe outbound UDP metadata from the system ETW provider.
+//! The first datagrams can leave before the next poll installs a host route.
+
+use std::{collections::HashSet, ffi::OsStr, net::Ipv4Addr};
+
+#[cfg(windows)]
+pub(super) use win::DiscordMonitor;
+
+fn is_discord(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case("Discord.exe")
+}
+
+fn tcp_remote(pids: &HashSet<u32>, owner: u32, address: u32) -> Option<Ipv4Addr> {
+    pids.contains(&owner)
+        .then(|| Ipv4Addr::from(address.to_ne_bytes()))
+}
+
+// UdpIp_TypeGroup1 v2 (IPv4 Send): PID, size, daddr, saddr, ports, ...
+// https://learn.microsoft.com/windows/win32/etw/udpip-typegroup1
+// The event header may refer to a system thread. Use the payload PID.
+fn udp_sender(version: u8, data: &[u8]) -> Option<(u32, Ipv4Addr)> {
+    if version != 2 || data.len() < 12 {
+        return None;
+    }
+    let pid = u32::from_le_bytes(data.get(..4)?.try_into().ok()?);
+    let addr: [u8; 4] = data.get(8..12)?.try_into().ok()?;
+    Some((pid, addr.into()))
+}
+
+#[derive(Default)]
+struct Observations {
+    pids: HashSet<u32>,
+    pending: HashSet<(u32, Ipv4Addr)>,
+}
+
+impl Observations {
+    fn record(&mut self, pid: u32, ip: Ipv4Addr) {
+        if self.pids.contains(&pid) {
+            self.pending.insert((pid, ip));
+        }
+    }
+
+    fn poll(&mut self, pids: &HashSet<u32>) -> HashSet<Ipv4Addr> {
+        self.pids.clone_from(pids);
+        self.pending
+            .drain()
+            .filter_map(|(pid, ip)| pids.contains(&pid).then_some(ip))
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::*;
+    use std::{
+        io,
+        mem::{offset_of, size_of, size_of_val},
+        ptr::null,
+        sync::{mpsc, Arc, Mutex},
+        thread,
+    };
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    use windows_sys::{
+        core::GUID,
+        Win32::{
+            Foundation::{ERROR_CANCELLED, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+            NetworkManagement::IpHelper::{
+                GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_ESTAB,
+                MIB_TCP_STATE_SYN_SENT, TCP_TABLE_OWNER_PID_CONNECTIONS,
+            },
+            Networking::WinSock::AF_INET,
+            System::Diagnostics::Etw::*,
+        },
+    };
+
+    pub struct DiscordMonitor {
+        processes: System,
+        udp: Option<UdpTrace>,
+        was_running: bool,
+    }
+
+    impl DiscordMonitor {
+        pub fn new() -> Self {
+            Self {
+                processes: System::new(),
+                udp: None,
+                was_running: false,
+            }
+        }
+
+        pub fn poll(&mut self) -> HashSet<Ipv4Addr> {
+            self.processes.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            let pids: HashSet<_> = self
+                .processes
+                .processes()
+                .iter()
+                .filter(|(_, process)| is_discord(process.name()))
+                .map(|(pid, _)| pid.as_u32())
+                .collect();
+            if pids.is_empty() {
+                self.udp = None;
+                self.was_running = false;
+                return HashSet::new();
+            }
+
+            // Only keep the system trace running while Discord is present.
+            if !self.was_running {
+                self.was_running = true;
+                match UdpTrace::start() {
+                    Ok(trace) => self.udp = Some(trace),
+                    Err(err) => log::warn!("Discord UDP tracking unavailable (ETW): {err}"),
+                }
+            }
+            let mut ips = self.udp.as_ref().map_or_else(HashSet::new, |trace| {
+                trace
+                    .events
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .poll(&pids)
+            });
+            if let Err(err) = add_tcp(&pids, &mut ips) {
+                log::warn!("GetExtendedTcpTable: {err}");
+            }
+            ips
+        }
+    }
+
+    fn add_tcp(pids: &HashSet<u32>, ips: &mut HashSet<Ipv4Addr>) -> io::Result<()> {
+        // MIB_TCPTABLE_OWNER_PID is a DWORD count followed by DWORD-aligned
+        // rows. The table may grow between the size query and the actual read.
+        let mut table = vec![0u32; 1024];
+        for _ in 0..4 {
+            let mut bytes = size_of_val(table.as_slice()) as u32;
+            let result = unsafe {
+                GetExtendedTcpTable(
+                    table.as_mut_ptr().cast(),
+                    &mut bytes,
+                    0,
+                    AF_INET.into(),
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
+                    0,
+                )
+            };
+            if result == ERROR_INSUFFICIENT_BUFFER {
+                table.resize((bytes as usize).div_ceil(size_of::<u32>()), 0);
+                continue;
+            }
+            if result != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(result as i32));
+            }
+            let count = table[0] as usize;
+            if count > size_of_val(&table[1..]) / size_of::<MIB_TCPROW_OWNER_PID>() {
+                return Err(io::Error::other("invalid TCP table size"));
+            }
+            // SAFETY: count is bounded above and the row contains only u32s.
+            let rows = unsafe {
+                std::slice::from_raw_parts(
+                    table[1..].as_ptr().cast::<MIB_TCPROW_OWNER_PID>(),
+                    count,
+                )
+            };
+            for row in rows {
+                if matches!(
+                    row.dwState as i32,
+                    MIB_TCP_STATE_SYN_SENT | MIB_TCP_STATE_ESTAB
+                ) {
+                    if let Some(ip) = tcp_remote(pids, row.dwOwningPid, row.dwRemoteAddr) {
+                        ips.insert(ip);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(io::Error::from_raw_os_error(
+            ERROR_INSUFFICIENT_BUFFER as i32,
+        ))
+    }
+
+    // ETW expects room for the name immediately after EVENT_TRACE_PROPERTIES.
+    #[repr(C)]
+    struct Properties {
+        inner: EVENT_TRACE_PROPERTIES,
+        name: [u16; 128],
+    }
+
+    impl Properties {
+        fn new() -> Self {
+            Self {
+                inner: EVENT_TRACE_PROPERTIES {
+                    Wnode: WNODE_HEADER {
+                        BufferSize: size_of::<Self>() as u32,
+                        Flags: WNODE_FLAG_TRACED_GUID,
+                        ClientContext: 1,
+                        ..Default::default()
+                    },
+                    LoggerNameOffset: offset_of!(Self, name) as u32,
+                    ..Default::default()
+                },
+                name: [0; 128],
+            }
+        }
+    }
+
+    struct UdpTrace {
+        controller: CONTROLTRACE_HANDLE,
+        consumer: Option<PROCESSTRACE_HANDLE>,
+        worker: Option<thread::JoinHandle<()>>,
+        events: Arc<Mutex<Observations>>,
+    }
+
+    impl UdpTrace {
+        fn start() -> io::Result<Self> {
+            let mut name: Vec<_> = format!("RouteX-Discord-UDP-{}\0", std::process::id())
+                .encode_utf16()
+                .collect();
+            let mut props = Properties::new();
+            props.inner.Wnode.Guid = GUID::from_u128(rand::random());
+            props.inner.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+            props.inner.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
+            props.inner.FlushTimer = 1;
+            let mut controller = CONTROLTRACE_HANDLE::default();
+            let code = unsafe { StartTraceW(&mut controller, name.as_ptr(), &mut props.inner) };
+            if code != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+
+            // From here on, every failed startup path also stops our session.
+            let mut trace = Self {
+                controller,
+                consumer: None,
+                worker: None,
+                events: Arc::default(),
+            };
+            let events = Arc::clone(&trace.events);
+            let (opened, ready) = mpsc::channel();
+            trace.worker = Some(thread::Builder::new().spawn(move || {
+                let mut file = EVENT_TRACE_LOGFILEW {
+                    LoggerName: name.as_mut_ptr(),
+                    Context: Arc::as_ptr(&events).cast_mut().cast(),
+                    ..Default::default()
+                };
+                file.Anonymous1.ProcessTraceMode =
+                    PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+                file.Anonymous2.EventRecordCallback = Some(on_event);
+                let consumer = unsafe { OpenTraceW(&mut file) };
+                if consumer.Value == u64::MAX {
+                    let _ = opened.send(Err(io::Error::last_os_error()));
+                    return;
+                }
+                if opened.send(Ok(consumer)).is_err() {
+                    unsafe { CloseTrace(consumer) };
+                    return;
+                }
+                let code = unsafe { ProcessTrace(&consumer, 1, null(), null()) };
+                if !matches!(code, ERROR_SUCCESS | ERROR_CANCELLED) {
+                    log::warn!("Discord UDP ProcessTrace: {code}");
+                }
+            })?);
+            trace.consumer = Some(ready.recv().map_err(io::Error::other)??);
+            Ok(trace)
+        }
+    }
+
+    impl Drop for UdpTrace {
+        fn drop(&mut self) {
+            // Always stop by our own handle. Never take over another logger.
+            let mut props = Properties::new();
+            let code = unsafe {
+                ControlTraceW(
+                    self.controller,
+                    null(),
+                    &mut props.inner,
+                    EVENT_TRACE_CONTROL_STOP,
+                )
+            };
+            if code != ERROR_SUCCESS {
+                log::warn!("Discord UDP ControlTraceW(STOP): {code}");
+            }
+            if let Some(consumer) = self.consumer.take() {
+                unsafe { CloseTrace(consumer) };
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
+        // ETW owns record and UserData for this callback. The consumer thread
+        // holds the Arc backing UserContext until ProcessTrace returns.
+        let event = unsafe { &*record };
+        let provider = event.EventHeader.ProviderId;
+        let descriptor = event.EventHeader.EventDescriptor;
+        if descriptor.Opcode as u32 != EVENT_TRACE_TYPE_SEND
+            || provider.data1 != UdpIpGuid.data1
+            || provider.data2 != UdpIpGuid.data2
+            || provider.data3 != UdpIpGuid.data3
+            || provider.data4 != UdpIpGuid.data4
+            || event.UserData.is_null()
+            || event.UserContext.is_null()
+        {
+            return;
+        }
+        let data = unsafe {
+            std::slice::from_raw_parts(event.UserData.cast::<u8>(), event.UserDataLength.into())
+        };
+        if let Some((pid, ip)) = udp_sender(descriptor.Version, data) {
+            let events = unsafe { &*event.UserContext.cast::<Mutex<Observations>>() };
+            if let Ok(mut state) = events.lock() {
+                state.record(pid, ip);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_process_name_ignores_case() {
+        assert!(is_discord(OsStr::new("dIsCoRd.ExE")));
+        assert!(!is_discord(OsStr::new("FakeDiscord.exe")));
+        assert!(!is_discord(OsStr::new("Discord.exe.bak")));
+    }
+
+    #[test]
+    fn tcp_uses_the_owner_and_network_order_address() {
+        let pids = HashSet::from([5, 6]);
+        let raw = u32::from_ne_bytes([162, 159, 128, 233]);
+        assert_eq!(
+            tcp_remote(&pids, 6, raw),
+            Some(Ipv4Addr::new(162, 159, 128, 233))
+        );
+        assert_eq!(tcp_remote(&pids, 7, raw), None);
+    }
+
+    #[test]
+    fn ipv4_udp_send_uses_payload_pid_and_network_order_address() {
+        let data = [0x34, 0x12, 0, 0, 100, 0, 0, 0, 104, 29, 1, 2, 10, 0, 0, 2];
+        assert_eq!(
+            udp_sender(2, &data),
+            Some((0x1234, Ipv4Addr::new(104, 29, 1, 2)))
+        );
+        assert_eq!(udp_sender(2, &data[..11]), None);
+        assert_eq!(udp_sender(1, &data), None);
+    }
+
+    #[test]
+    fn only_keep_distinct_destinations_of_current_discord_processes() {
+        let mut events = Observations::default();
+        events.poll(&HashSet::from([1, 2]));
+        let voice = Ipv4Addr::new(104, 29, 42, 3);
+        events.record(1, voice);
+        events.record(1, voice);
+        events.record(2, Ipv4Addr::new(104, 29, 42, 4));
+        events.record(3, Ipv4Addr::new(104, 29, 42, 5));
+        let current = HashSet::from([1, 3]);
+        assert_eq!(events.poll(&current), HashSet::from([voice]));
+        assert!(events.poll(&current).is_empty());
+    }
+}

@@ -4,7 +4,7 @@ mod config;
 mod games;
 #[cfg(windows)]
 mod latency;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod routing;
 #[cfg(any(windows, test))]
 mod tunnel;
